@@ -393,20 +393,35 @@ class VoxelMap:
         Watch out for points that hit the robot itself (SELF_BOX).
         EXTRA CREDIT: also count the hits per voxel in self.hits (3-D map).
         """
-
+        
         lidarPtsWorld = to_world(pts, pose3d)
-        (ix, iy, ok) = self._index(lidarPtsWorld[:, 0], lidarPtsWorld[:, 1]) #row is iy, column is ix
-        for i in range(len(pts)): 
-            for j in range(len(pts)): 
-                if ok[i, j]: 
-                    self.col_hits[iy[i], ix[j]] += 1
+        for x,y,z in lidarPtsWorld:
+            iy, ix, ok = self._index(x, y)
+            self_x=pose3d[0][0]
+            self_y=pose3d[0][1]
+            self_x=x-self_x
+            self_y=y-self_y
+            if self_x<SELF_BOX[0]-0.05 or self_x>SELF_BOX[1]+0.05 or self_y<SELF_BOX[2]-0.05 or self_y>SELF_BOX[3]+0.05 and z>(FLOOR_Z):
+                print(self_x)
+                np.add.at(self.col_hits, (iy[ok], ix[ok]), 1)
+            else:
+                np.add.at(self.free_count, (iy[ok], ix[ok]), 1)
 
-        assert False, 'TODO (PART 1): VoxelMap.update is not implemented yet'
 
     def occupied(self):
         """TODO: 2-D obstacle map (ny x nx, bool) from self.col_hits. Like the Lab 5 threshold:
         a few stray hits must not become obstacles."""
-        assert False, 'TODO (PART 1): VoxelMap.occupied is not implemented yet'
+        rows, columns = self.col_hits.shape
+        lidarPtsWorld = np.zeros([rows, columns], bool)
+        for ny in range(rows):
+            for nx in range(columns):
+                if self.col_hits[ny][nx]>23:
+                    lidarPtsWorld[ny][nx] = True
+                else:
+                    lidarPtsWorld[ny][nx] = False
+                
+        return lidarPtsWorld
+
 
     def top(self):
         """Height [m] of the highest 3-D map voxel (with >= 2 hits) in each cell (ny x nx), or None
@@ -418,7 +433,16 @@ class VoxelMap:
 
     def free(self):
         """TODO: 2-D free-space map (ny x nx, bool). Cells never seen are unknown, not free."""
-        assert False, 'TODO (PART 1): VoxelMap.free is not implemented yet'
+        rows, columns = self.col_hits.shape
+        lidarPtsWorld = np.zeros([rows, columns], bool)
+        for ny in range(rows):
+            for nx in range(columns):
+                if self.free_count[ny][nx]>23:
+                    lidarPtsWorld[ny][nx] = True
+                else:
+                    lidarPtsWorld[ny][nx] = False
+                
+        return lidarPtsWorld
 
     def voxels(self, min_hits=OBST_HITS):
         """Occupied voxels as an N x 3 array of (row, column, layer), only in occupied cells
@@ -476,7 +500,16 @@ class Planner:
           self.clear     distance [m] from every cell to the nearest obstacle or unknown cell
           self.cost      cost of every cell (higher close to obstacles)
         """
-        assert False, 'TODO (PART 2): Planner.update is not implemented yet'
+        self.occ=vmap.occupied()
+        self.free=vmap.free()
+        for (x,y), occupied_cells in self.occ:
+            if occupied_cells == True:
+                for i in range (x, x+0.33):
+                    for j in range(y, y+0.33):
+                        self.cost()
+
+
+        
 
     def from_robot(self, x, y):
         """Shortest paths from the robot at world (x, y) to every cell (Dijkstra or A*).
