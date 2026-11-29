@@ -402,10 +402,9 @@ class VoxelMap:
             self_x=x-self_x
             self_y=y-self_y
             if self_x<SELF_BOX[0]-0.05 or self_x>SELF_BOX[1]+0.05 or self_y<SELF_BOX[2]-0.05 or self_y>SELF_BOX[3]+0.05 and z>(FLOOR_Z):
-                print(self_x)
-                np.add.at(self.col_hits, (iy[ok], ix[ok]), 1)
+                np.add.at(self.col_hits, (iy[ok], ix[ok]), 1000)
             else:
-                np.add.at(self.free_count, (iy[ok], ix[ok]), 1)
+                np.add.at(self.free_count, (iy[ok], ix[ok]), 1000)
 
 
     def occupied(self):
@@ -415,7 +414,7 @@ class VoxelMap:
         lidarPtsWorld = np.zeros([rows, columns], bool)
         for ny in range(rows):
             for nx in range(columns):
-                if self.col_hits[ny][nx]>23:
+                if self.col_hits[ny][nx]>56000:
                     lidarPtsWorld[ny][nx] = True
                 else:
                     lidarPtsWorld[ny][nx] = False
@@ -437,7 +436,7 @@ class VoxelMap:
         lidarPtsWorld = np.zeros([rows, columns], bool)
         for ny in range(rows):
             for nx in range(columns):
-                if self.free_count[ny][nx]>23:
+                if self.free_count[ny][nx]>56000:
                     lidarPtsWorld[ny][nx] = True
                 else:
                     lidarPtsWorld[ny][nx] = False
@@ -500,28 +499,94 @@ class Planner:
           self.clear     distance [m] from every cell to the nearest obstacle or unknown cell
           self.cost      cost of every cell (higher close to obstacles)
         """
-        self.occ=vmap.occupied()
-        self.free=vmap.free()
-        for (x,y), occupied_cells in self.occ:
-            if occupied_cells == True:
-                for i in range (x, x+0.33):
-                    for j in range(y, y+0.33):
-                        self.cost()
-
-
+        COST_NEAR_OBJ=50 # Additional cost to prevent going near an object
+        self.occ=self.m.occupied()
+        self.free=self.m.free()
+        self.free[self.occ==True]=False #Set to false if counted as both free and obs just to be safe
         
+        self.clear=ndimage.distance_transform_edt(self.free)
+        
+        self.passable=self.free #Set equal to the free map for now
+        self.passable[self.clear<r_lethal]=False
+        self.cost = np.full((self.ny, self.nx), np.inf) # We want the cost of every cell - anything within the R_LETHAL amount of distance from an obstacle get COST_NEAR_OBJ
+
+        # For anything near an obstacle, but passable still, add extra to the cost
+        self.cost[self.free] = 1
+
+        self.cost[self.free & (self.clear <= r_lethal + 1)] += COST_NEAR_OBJ
+
 
     def from_robot(self, x, y):
         """Shortest paths from the robot at world (x, y) to every cell (Dijkstra or A*).
         TODO: set self.dist (ny x nx path costs, np.inf = unreachable), keep whatever path_to()
         needs, and return self.dist.
         """
-        assert False, 'TODO (PART 2): Planner.from_robot is not implemented yet'
+        #Dijkstra - needs adjacency matrix to represent graph
+        # We need to make it a square with each node and its neighbors
+        num_cells = self.nx*self.ny
 
+        rows=[]
+        columns=[]
+        weights=[]
+
+        for curr_y in range(self.ny):
+            for curr_x in range(self.nx):
+                if not self.passable[curr_y, curr_x]:
+                    continue #If not able to reach it, it's going to be 0 in the 2D graph
+
+                for neigh_x, neigh_y in ((-1,0), (-1,-1), (0,-1), (-1,1), (0,1), (1,-1), (1,0), (1,1)): # Go through all the neighbors 8 ways
+                    act_x, act_y = curr_x+neigh_x, curr_y+neigh_y
+                    if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: #If neighbor not in the graph and not passable, move on
+                        continue
+                    # Add up the cost of the neighbor and the current node
+                    edge_cost=self.cost[curr_y, curr_x]+ self.cost[act_y, act_x]
+                    # Since it's ny*nx x ny*nx we need to properly shift it
+                    node = curr_y*self.nx + curr_x
+                    neighbor = act_y*self.nx + act_x
+
+                    rows.append(node)
+                    columns.append(neighbor)
+                    weights.append(edge_cost)
+
+                    rows.append(neighbor)
+                    columns.append(node)
+                    weights.append(edge_cost)
+
+        sparse_graph = csr_matrix((weights, (rows, columns)), shape=(num_cells,num_cells))
+
+        self.start = y * self.nx + x # Set start to the correct node, share it with path_to
+        self.dist, self.predec = dijkstra(csgraph=sparse_graph, directed=False, indices=self.start, return_predecessors=True)
+
+        # Reshape dist to be accurate to the actual shape
+        self.dist = self.dist.reshape((self.ny, self.nx)) #Returns how far it is from the starting position
+        # self.predec = self.predec.reshape((self.ny, self.nx)) #Returns the path to get to each cell from starting position
+        
     def path_to(self, iy, ix):
         """TODO: path from the robot to cell (row iy, column ix) as a list of world (x, y)
         points, or None if that cell cannot be reached."""
-        assert False, 'TODO (PART 2): Planner.path_to is not implemented yet'
+
+        ending_node = iy*self.nx + ix
+
+        path = []
+
+        curr_node = ending_node
+
+        if curr_node != self.start and self.predec[curr_node] == -9999:
+            return None
+
+        while curr_node != self.start:
+            x = curr_node % self.nx
+            y = (curr_node - x)/self.nx
+
+            path.append([x,y])
+
+            curr_node=self.predec[curr_node]
+
+        path.append(curr_node) #Append the start which will be the curr_node (hopefully)
+
+        path.reverse()
+
+        return path
 
 
 planner = Planner(vmap)
@@ -543,14 +608,45 @@ def plan(r_lethal=R_LETHAL):
 def obstacle_points(pts):
     """TODO: x, y (base frame) of the lidar points (N x 3, base frame) that the robot could
     hit while driving. Return two arrays (px, py)."""
-    assert False, 'TODO (PART 3): obstacle_points is not implemented yet'
+    
+    # Turn all the points to world
+    pose3d = stretch.pose3d()
+
+    w= to_world(pts, pose3d)
+    
+    world_to_base_pts_x, world_to_base_pts_y, world_to_base_pts_z = w[:, 0], w[:, 1], w[:, 2]
+    #Initalize 2 empty arrays to get the obstacles that could get hit
+    px=[]
+    py=[]
+    
+    # Figure out if they're obstacles
+    occupied=vmap.occupied()
+    for x in world_to_base_pts_x:
+        for y in world_to_base_pts_y:
+            act_cell = vmap.cell(x,y)
+            if occupied[act_cell]:
+                px.append(x)
+                py.append(y)
+        
+    return px, py
 
 
 def footprint_dist(px, py):
     """TODO: distance of each point (base frame) to the robot's outline (ROBOT_FOOTPRINT);
     0 for points inside it. Return an array."""
-    assert False, 'TODO (PART 3): footprint_dist is not implemented yet'
+    
+    # Not sure about this one
+    
+    dist_from_robot=0
+    
+    robot_x, robot_y, _ = stretch.pose()
+    for x,y in zip(px,py):
+        if (x>=ROBOT_FOOTPRINT[0] and x<=ROBOT_FOOTPRINT[1] and y>=ROBOT_FOOTPRINT[2] and y<=ROBOT_FOOTPRINT[3]):
+            continue
+        else:
+            dist_from_robot=np.linalg.norm(np.linalg.norm(np.array([x,y])-np.array([robot_x, robot_y])))
 
+    return dist_from_robot
 
 def robust_min(d, k=3):
     """k-th smallest value of array d (9.0 if d has fewer than k values).
@@ -592,8 +688,58 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     'reached' (within tol of the last point), 'blocked' (an obstacle is too close: stop before
     touching it) or 'timeout'. Call step() and sense() every iteration.
     """
-    assert False, 'TODO (PART 3): follow is not implemented yet'
+    for x,y in path:
+        speedmultiplier=0.3
+        turnmultiplier=0.4
+    
+        robot_x, robot_y, _ = stretch.pose()
+    
+        dist = np.lingalg.norm(np.array([x,y])-np.array([robot_x, robot_y]))
+    
+        counter = 0 #Number of steps, once we get to around ~10 steps and it can't be reached, time out
+    
+        # First check if point is an obstacle and if so return blocked
+        cell_x, cell_y=vmap.cell(x,y)
+        
+        occupied=vmap.occupied()
+        
+        if occupied[cell_x, cell_y]:
+            return 'blocked'
 
+        while(dist > tol and counter<20):
+            
+            step()
+            sense()
+            
+            counter+=1
+            
+            v = speedmultiplier * dist
+            omega = 0.0 #Only allow it to travel straight to simplify everything
+            v = min(v, v_max)
+            
+            travel_distance = TIMESTEP*v
+            
+            # Check for an obstacle that's in the way
+            next_x = robot_x + travel_distance
+            next_y = robot_y + travel_distance
+            
+            next_cell_x, next_cell_y = vmap.cell(next_x, next_y)
+            
+            if occupied[next_cell_x, next_cell_y]:
+                return 'blocked'
+            
+            stretch.drive(v, omega)
+            
+            robot_x, robot_y, _ = stretch.pose() #Get new pose everytime to get new distance
+            
+            dist = np.lingalg.norm(np.array([x,y])-np.array([robot_x, robot_y]))
+        
+        
+        if(counter<=20):
+            return 'reached'
+            
+        else:
+            return 'timeout'
 
 def fresh_scan():
     """Wait (up to ~10 steps) for the next lidar scan and return it (base frame, N x 3).
@@ -632,14 +778,82 @@ def back_off(dist=0.12):
 
 def rotate_to(theta, tol=0.01, time_limit=12.0):
     """TODO: turn in place to the world heading theta [rad]."""
-    assert False, 'TODO (PART 3): rotate_to is not implemented yet'
+    curr_x, curr_y, _ = stretch.pose() #get the pose of robot
+    
+    curr_theta = np.atan2(curr_y, curr_x)
+    
+    diff = np.abs(curr_theta-theta)
+    
+    time_tracker=0.0 # Track the time
 
+    turnmultiplier = 0.4
+
+    bearing = theta-curr_theta
+    bearing = wrap(bearing)
+    
+    while(diff>tol or time_tracker<time_limit):
+    
+        step()
+        sense()
+        
+        time_tracker+=TIMESTEP
+        
+        v=0.0
+        omega = turnmultiplier * bearing
+        
+        stretch.drive(v, omega)
+        
+    if (diff<=tol):
+        return True
+       
+    else:
+        return False
 
 def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
     """TODO: plan with the current map and drive to world (x, y), then turn to theta if given.
     Handle a blocked path (the map changes as the robot drives). Return True if the robot got
     there, False otherwise. time_limit [s] is for each attempt."""
-    assert False, 'TODO (PART 3): go_to is not implemented yet'
+
+    # Get the robot's pose
+    curr_pos_x, curr_pos_y, _ = stretch.pose()
+    
+    # Get the waypoints to get to x,y from Dijkstra
+    plan()
+    
+    path = planner.path_to(x,y)
+    
+    curr_time=0.0
+    
+    while(curr_time<time_limit):
+        for i,j in path:
+            curr_time+=TIMESTEP
+            
+            step()
+            sense()
+            
+            result = follow(path)
+            if (result == "blocked"):
+                for i in range(attempts):
+                    if (result == 'blocked'):
+                        mark_obstacle(i,j)
+                        upd_path = planner.path_to(x,y)
+                        result=follow(upd_path)
+                    else:
+                        break
+        break
+         
+    if (curr_time<time_limit):
+       rotated = rotate_to(theta)
+       return True
+       
+    else:
+       return False
+              
+            
+            
+            
+    
+    
 
 
 # =====================================================================================
