@@ -399,22 +399,21 @@ class VoxelMap:
             iy, ix, ok = self._index(x, y)
             self_x=pose3d[0][0]
             self_y=pose3d[0][1]
-            self_x=x-self_x
-            self_y=y-self_y
-            if self_x<SELF_BOX[0]-0.05 or self_x>SELF_BOX[1]+0.05 or self_y<SELF_BOX[2]-0.05 or self_y>SELF_BOX[3]+0.05 and z>(FLOOR_Z):
+            self_x=ix-self_x
+            self_y=iy-self_y
+            if self_x<SELF_BOX[0]-0.13 or self_x>SELF_BOX[1]+0.13 and self_y<SELF_BOX[2]-0.1 or self_y>SELF_BOX[3]+0.1 and z>=(FLOOR_Z) and z<=MAP_TOP and ok:
                 np.add.at(self.col_hits, (iy[ok], ix[ok]), 1000)
-            else:
+            elif ok:
                 np.add.at(self.free_count, (iy[ok], ix[ok]), 1000)
 
 
     def occupied(self):
         """TODO: 2-D obstacle map (ny x nx, bool) from self.col_hits. Like the Lab 5 threshold:
         a few stray hits must not become obstacles."""
-        rows, columns = self.col_hits.shape
-        lidarPtsWorld = np.zeros([rows, columns], bool)
-        for ny in range(rows):
-            for nx in range(columns):
-                if self.col_hits[ny][nx]>56000:
+        lidarPtsWorld = np.zeros([self.ny, self.nx], bool)
+        for ny in range(self.ny):
+            for nx in range(self.nx):
+                if self.col_hits[ny][nx]>90000:
                     lidarPtsWorld[ny][nx] = True
                 else:
                     lidarPtsWorld[ny][nx] = False
@@ -432,11 +431,10 @@ class VoxelMap:
 
     def free(self):
         """TODO: 2-D free-space map (ny x nx, bool). Cells never seen are unknown, not free."""
-        rows, columns = self.col_hits.shape
-        lidarPtsWorld = np.zeros([rows, columns], bool)
-        for ny in range(rows):
-            for nx in range(columns):
-                if self.free_count[ny][nx]>56000:
+        lidarPtsWorld = np.zeros([self.ny, self.nx], bool)
+        for ny in range(self.ny):
+            for nx in range(self.nx):
+                if self.free_count[ny][nx]>90000:
                     lidarPtsWorld[ny][nx] = True
                 else:
                     lidarPtsWorld[ny][nx] = False
@@ -632,7 +630,7 @@ def obstacle_points(pts):
 
 
 def footprint_dist(px, py):
-    """TODO: distance of each point (base frame) to the robot's outline (ROBOT_FOOTPRINT);
+    """TODO: distance of each point (base frame)  to the robot's outline (ROBOT_FOOTPRINT);
     0 for points inside it. Return an array."""
     
     # Not sure about this one
