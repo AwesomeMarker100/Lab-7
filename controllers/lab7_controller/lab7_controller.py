@@ -393,18 +393,56 @@ class VoxelMap:
         Watch out for points that hit the robot itself (SELF_BOX).
         EXTRA CREDIT: also count the hits per voxel in self.hits (3-D map).
         """
-        
-        lidarPtsWorld = to_world(pts, pose3d)
+        lidarPtsWorld = to_world(pts, pose3d) # Get the pts in the world
+        self_x, self_y = pose3d[0][0], pose3d[0][1] # Get the x y points of the robot position
+        robot_pts = self.cell(self_x, self_y) # Outputs a tuple of the robot cell on the map
         for x,y,z in lidarPtsWorld:
-            iy, ix, ok = self._index(x, y)
-            self_x=pose3d[0][0]
-            self_y=pose3d[0][1]
-            self_x=ix-self_x
-            self_y=iy-self_y
-            if self_x<SELF_BOX[0]-0.13 or self_x>SELF_BOX[1]+0.13 and self_y<SELF_BOX[2]-0.1 or self_y>SELF_BOX[3]+0.1 and z>=(FLOOR_Z) and z<=MAP_TOP and ok:
-                np.add.at(self.col_hits, (iy[ok], ix[ok]), 1000)
-            elif ok:
-                np.add.at(self.free_count, (iy[ok], ix[ok]), 1000)
+            diff_x = x-self_x
+            diff_y = y-self_y
+            iy, ix, ok = self._index(x, y) # Get the pts on the map
+            if diff_x<SELF_BOX[0]-0.13 or diff_x>SELF_BOX[1]+0.13 and diff_y<SELF_BOX[2]-0.1 or diff_y>SELF_BOX[3]+0.1 and z>=(FLOOR_Z) and z<=MAP_TOP and ok:
+                np.add.at(self.col_hits, (iy[ok], ix[ok]), 1)
+                
+                #Count the cells it passed over before hitting the floor
+                robot = np.array([robot_pts[0], robot_pts[1]])
+                end = np.array([iy, ix])
+                
+                #Every cell is 0.05 meters apart
+                dist = np.linalg.norm(robot-end)
+                steps = int(dist/VOX) + 1
+                
+                cells = np.linspace(robot, end, num=steps)
+                
+                # cells = np.floor(points/VOX).astype(np.int64)   
+                # print(cells[0]) 
+                
+                for row in range(len(cells)):
+                    x = (cells[row][1]).astype(np.int64)
+                    y = (cells[row][0]).astype(np.int64)
+                    if self.inside(iy, ix) and (iy, ix) != (y,x) :
+                        np.add.at(self.free_count, (y, x), 1)
+                        
+            elif ok and z<=FLOOR_Z:
+                #Count the cells it passed over before hitting the floor
+                robot = np.array([robot_pts[0], robot_pts[1]])
+                end = np.array([iy, ix])
+                
+                #Every cell is 0.05 meters apart
+                dist = np.linalg.norm(robot-end)
+                steps = int(dist/VOX) + 1
+                
+                cells = np.linspace(robot, end, num=steps)
+                
+                # cells = np.floor(points/VOX).astype(np.int64)   
+                # print(cells[0]) 
+                
+                for row in range(len(cells)):
+                    ix = (cells[row][1]).astype(np.int64)
+                    iy = (cells[row][0]).astype(np.int64)
+                    if self.inside(iy, ix):
+                        np.add.at(self.free_count, (iy, ix), 1)
+                
+                
 
 
     def occupied(self):
@@ -413,7 +451,7 @@ class VoxelMap:
         lidarPtsWorld = np.zeros([self.ny, self.nx], bool)
         for ny in range(self.ny):
             for nx in range(self.nx):
-                if self.col_hits[ny][nx]>90000:
+                if self.col_hits[ny][nx]>23:
                     lidarPtsWorld[ny][nx] = True
                 else:
                     lidarPtsWorld[ny][nx] = False
@@ -434,7 +472,7 @@ class VoxelMap:
         lidarPtsWorld = np.zeros([self.ny, self.nx], bool)
         for ny in range(self.ny):
             for nx in range(self.nx):
-                if self.free_count[ny][nx]>90000:
+                if self.free_count[ny][nx]>26:
                     lidarPtsWorld[ny][nx] = True
                 else:
                     lidarPtsWorld[ny][nx] = False
@@ -583,6 +621,8 @@ class Planner:
         path.append(curr_node) #Append the start which will be the curr_node (hopefully)
 
         path.reverse()
+        
+        print(path)
 
         return path
 
@@ -686,6 +726,7 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     'reached' (within tol of the last point), 'blocked' (an obstacle is too close: stop before
     touching it) or 'timeout'. Call step() and sense() every iteration.
     """
+    print("i'm following")
     for x,y in path:
         speedmultiplier=0.3
         turnmultiplier=0.4
@@ -789,7 +830,10 @@ def rotate_to(theta, tol=0.01, time_limit=12.0):
     bearing = theta-curr_theta
     bearing = wrap(bearing)
     
-    while(diff>tol or time_tracker<time_limit):
+    while(diff>tol and time_tracker<time_limit):
+    
+        print(diff, tol)
+        print(time_tracker)
     
         step()
         sense()
@@ -842,6 +886,7 @@ def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
          
     if (curr_time<time_limit):
        rotated = rotate_to(theta)
+       print("path complete")
        return True
        
     else:
