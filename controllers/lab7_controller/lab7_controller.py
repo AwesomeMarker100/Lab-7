@@ -413,9 +413,6 @@ class VoxelMap:
                 
                 cells = np.linspace(robot, end, num=steps)
                 
-                # cells = np.floor(points/VOX).astype(np.int64)   
-                # print(cells[0]) 
-                
                 for row in range(len(cells)):
                     x = (cells[row][1]).astype(np.int64)
                     y = (cells[row][0]).astype(np.int64)
@@ -432,7 +429,7 @@ class VoxelMap:
                 steps = int(dist/VOX) + 1
                 
                 cells = np.linspace(robot, end, num=steps)
-                
+
                 # cells = np.floor(points/VOX).astype(np.int64)   
                 # print(cells[0]) 
                 
@@ -451,7 +448,7 @@ class VoxelMap:
         lidarPtsWorld = np.zeros([self.ny, self.nx], bool)
         for ny in range(self.ny):
             for nx in range(self.nx):
-                if self.col_hits[ny][nx]>23:
+                if self.col_hits[ny][nx]>=3:
                     lidarPtsWorld[ny][nx] = True
                 else:
                     lidarPtsWorld[ny][nx] = False
@@ -472,7 +469,7 @@ class VoxelMap:
         lidarPtsWorld = np.zeros([self.ny, self.nx], bool)
         for ny in range(self.ny):
             for nx in range(self.nx):
-                if self.free_count[ny][nx]>26:
+                if self.free_count[ny][nx]>25 and self.col_hits[ny][nx]<25:
                     lidarPtsWorld[ny][nx] = True
                 else:
                     lidarPtsWorld[ny][nx] = False
@@ -564,6 +561,8 @@ class Planner:
         rows=[]
         columns=[]
         weights=[]
+        
+        cost_mat = np.zeros_like(self.occ)
 
         for curr_y in range(self.ny):
             for curr_x in range(self.nx):
@@ -574,19 +573,21 @@ class Planner:
                     act_x, act_y = curr_x+neigh_x, curr_y+neigh_y
                     if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: #If neighbor not in the graph and not passable, move on
                         continue
+                    
                     # Add up the cost of the neighbor and the current node
-                    edge_cost=self.cost[curr_y, curr_x]+ self.cost[act_y, act_x]
+                    edge_cost = self.cost[curr_y, curr_x]+ self.cost[act_y, act_x]
+                    cost_mat[act_y, act_x] = edge_cost
                     # Since it's ny*nx x ny*nx we need to properly shift it
                     node = curr_y*self.nx + curr_x
                     neighbor = act_y*self.nx + act_x
 
-                    rows.append(node)
-                    columns.append(neighbor)
-                    weights.append(edge_cost)
+                    #rows.append(node)
+                    #columns.append(neighbor)
+                    #weights.append(edge_cost)
 
-                    rows.append(neighbor)
-                    columns.append(node)
-                    weights.append(edge_cost)
+                    #rows.append(neighbor)
+                    #columns.append(node)
+                    #weights.append(edge_cost)
 
         sparse_graph = csr_matrix((weights, (rows, columns)), shape=(num_cells,num_cells))
 
