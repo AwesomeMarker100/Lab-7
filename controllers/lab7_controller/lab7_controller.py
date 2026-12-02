@@ -393,21 +393,45 @@ class VoxelMap:
         Watch out for points that hit the robot itself (SELF_BOX).
         EXTRA CREDIT: also count the hits per voxel in self.hits (3-D map).
         """
+        if pts is None or len(pts) == 0:
+            return
 
-        lidarPtsWorld = to_world(pts, pose3d)
-        (ix, iy, ok) = self._index(lidarPtsWorld[:, 0], lidarPtsWorld[:, 1]) #row is iy, column is ix
-        for i in range(len(pts)): 
-            for j in range(len(pts)): 
-                if ok[i, j]: 
-                    self.col_hits[iy[i], ix[j]] += 1
+        # Ignore lidar returns from robot
+        xmin, xmax, ymin, ymax = SELF_BOX
+        x, y = pts[:, 0], pts[:, 1]
+        own = ((x >= xmin) & (x <= xmax) &
+               (y >= ymin) & (y <= ymax))
+        w = to_world(pts[~own], pose3d)
 
-        assert False, 'TODO (PART 1): VoxelMap.update is not implemented yet'
+        iy, ix, inside = self._index(w[:, 0], w[:, 1])
+        z = w[:, 2]
+        obs = inside & (z >= FLOOR_Z) & (z <= ROBOT_HEIGHT)
+        np.add.at(self.col_hits, (iy[obs], ix[obs]), 1)
+
+        origin = to_world(np.array([LIDAR_POS]), pose3d)[0]
+        down = z < origin[2]
+        if np.any(down):
+            delta = w[down, :2] - origin[:2]
+            length = np.linalg.norm(delta, axis=1)
+            n = max(1, int(np.ceil(length.max() / (VOX / 2))))
+            fractions = np.arange(n) / n
+            samples = (origin[:2] + fractions[:, None, None] *
+                       delta[None, :, :]).reshape(-1, 2)
+            fy, fx, valid = self._index(samples[:, 0], samples[:, 1])
+            seen = np.zeros_like(self.free_count, dtype=bool)
+            seen[fy[valid], fx[valid]] = True
+
+            # Endpoint is free when ray hits floor
+            floor = inside & down & (z < FLOOR_Z)
+            seen[iy[floor], ix[floor]] = True
+            self.free_count[seen] += 1
 
     def occupied(self):
         """TODO: 2-D obstacle map (ny x nx, bool) from self.col_hits. Like the Lab 5 threshold:
         a few stray hits must not become obstacles."""
-        assert False, 'TODO (PART 1): VoxelMap.occupied is not implemented yet'
-
+        
+        return self.col_hits >= 3
+        
     def top(self):
         """Height [m] of the highest 3-D map voxel (with >= 2 hits) in each cell (ny x nx), or None
         if there is no 3-D map (self.hits is empty; it is extra credit)."""
@@ -418,7 +442,8 @@ class VoxelMap:
 
     def free(self):
         """TODO: 2-D free-space map (ny x nx, bool). Cells never seen are unknown, not free."""
-        assert False, 'TODO (PART 1): VoxelMap.free is not implemented yet'
+        
+        return (self.free_count > 0) & ~self.occupied()
 
     def voxels(self, min_hits=OBST_HITS):
         """Occupied voxels as an N x 3 array of (row, column, layer), only in occupied cells
