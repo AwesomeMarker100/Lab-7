@@ -429,9 +429,6 @@ class VoxelMap:
                 steps = int(dist/VOX) + 1
                 
                 cells = np.linspace(robot, end, num=steps)
-
-                # cells = np.floor(points/VOX).astype(np.int64)   
-                # print(cells[0]) 
                 
                 for row in range(len(cells)):
                     ix = (cells[row][1]).astype(np.int64)
