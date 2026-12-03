@@ -393,31 +393,46 @@ class VoxelMap:
         Watch out for points that hit the robot itself (SELF_BOX).
         EXTRA CREDIT: also count the hits per voxel in self.hits (3-D map).
         """
-        lidarPtsWorld = to_world(pts, pose3d) # Get the pts in the world
+        global LIDAR_POS
+        
+        # Slice the 3 columns into separate 1D views
+        x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+        
+        non_self_pts = pts[(x<SELF_BOX[0]-0.13) | (x>SELF_BOX[1]+0.13) | (y<SELF_BOX[2]-0.13) | (y>SELF_BOX[3]+0.13)]
+        non_self_pts = pts[(x>-3) & (x<3) & (y>-3) & (y<3)] #Limit the radius of the scan to 3m
+        
+        lidarPtsWorld = to_world(non_self_pts, pose3d) # Get the pts in the world
+        
         self_x, self_y = pose3d[0][0], pose3d[0][1] # Get the x y points of the robot position
         robot_pts = self.cell(self_x, self_y) # Outputs a tuple of the robot cell on the map
+        
+        LIDAR_POS_WORLD=to_world(LIDAR_POS, pose3d) # Get the LiDAR pose to compare the heights with
+        
+        in_map = self._index(lidarPtsWorld[:, 0], lidarPtsWorld[:, 1])
+
+        lidarPtsWorld = lidarPtsWorld[in_map[2]]
+        
         for x,y,z in lidarPtsWorld:
-            diff_x = x-self_x
-            diff_y = y-self_y
             iy, ix, ok = self._index(x, y) # Get the pts on the map
-            if diff_x<SELF_BOX[0]-0.13 or diff_x>SELF_BOX[1]+0.13 and diff_y<SELF_BOX[2]-0.1 or diff_y>SELF_BOX[3]+0.1 and z>=(FLOOR_Z) and z<=MAP_TOP and ok:
-                np.add.at(self.col_hits, (iy[ok], ix[ok]), 1)
+            if z<MAP_TOP and z>FLOOR_Z and ok: # Check for hit points
+                np.add.at(self.col_hits, (iy[ok], ix[ok]), 1) # Is it a hit?
                 
-                #Count the cells it passed over before hitting the floor
-                robot = np.array([robot_pts[0], robot_pts[1]])
-                end = np.array([iy, ix])
-                
-                #Every cell is 0.05 meters apart
-                dist = np.linalg.norm(robot-end)
-                steps = int(dist/VOX) + 1
-                
-                cells = np.linspace(robot, end, num=steps)
-                
-                for row in range(len(cells)):
-                    x = (cells[row][1]).astype(np.int64)
-                    y = (cells[row][0]).astype(np.int64)
-                    if self.inside(iy, ix) and (iy, ix) != (y,x) :
-                        np.add.at(self.free_count, (y, x), 1)
+                if z<LIDAR_POS_WORLD[2]:
+                    #Count the cells it passed over before hitting the floor
+                    robot = np.array([robot_pts[0], robot_pts[1]])
+                    end = np.array([iy, ix])
+                    
+                    #Every cell is 0.05 meters apart
+                    dist = np.linalg.norm(robot-end)
+                    steps = int(dist/VOX) + 1
+                    
+                    cells = np.linspace(robot, end, num=steps)
+                    
+                    for row in range(len(cells)):
+                        cell_x = (cells[row][1]).astype(np.int64)
+                        cell_y = (cells[row][0]).astype(np.int64)
+                        if self.inside(cell_y, cell_x) and (iy, ix) != (cell_y,cell_x) :
+                            np.add.at(self.free_count, (cell_y, cell_x), 1)
                         
             elif ok and z<=FLOOR_Z:
                 #Count the cells it passed over before hitting the floor
@@ -429,12 +444,18 @@ class VoxelMap:
                 steps = int(dist/VOX) + 1
                 
                 cells = np.linspace(robot, end, num=steps)
+
+                # cells = np.floor(points/VOX).astype(np.int64)   
+                # print(cells[0]) 
                 
                 for row in range(len(cells)):
-                    ix = (cells[row][1]).astype(np.int64)
-                    iy = (cells[row][0]).astype(np.int64)
-                    if self.inside(iy, ix):
-                        np.add.at(self.free_count, (iy, ix), 1)
+                    cell_x = (cells[row][1]).astype(np.int64)
+                    cell_y = (cells[row][0]).astype(np.int64)
+                    if self.inside(cell_y, cell_x):
+                        np.add.at(self.free_count, (cell_y, cell_x), 1)
+                        
+            else:
+                print(iy, ix)
                 
                 
 
@@ -466,7 +487,7 @@ class VoxelMap:
         lidarPtsWorld = np.zeros([self.ny, self.nx], bool)
         for ny in range(self.ny):
             for nx in range(self.nx):
-                if self.free_count[ny][nx]>25 and self.col_hits[ny][nx]<25:
+                if self.free_count[ny][nx]>30 and self.col_hits[ny][nx]<3:
                     lidarPtsWorld[ny][nx] = True
                 else:
                     lidarPtsWorld[ny][nx] = False
@@ -545,7 +566,6 @@ class Planner:
 
         self.cost[self.free & (self.clear <= r_lethal + 1)] += COST_NEAR_OBJ
 
-
     def from_robot(self, x, y):
         """Shortest paths from the robot at world (x, y) to every cell (Dijkstra or A*).
         TODO: set self.dist (ny x nx path costs, np.inf = unreachable), keep whatever path_to()
@@ -559,37 +579,36 @@ class Planner:
         columns=[]
         weights=[]
         
-        cost_mat = np.zeros_like(self.occ)
+        # cost_mat = np.zeros_like(self.occ)
 
         for curr_y in range(self.ny):
             for curr_x in range(self.nx):
                 if not self.passable[curr_y, curr_x]:
                     continue #If not able to reach it, it's going to be 0 in the 2D graph
-
-                for neigh_x, neigh_y in ((-1,0), (-1,-1), (0,-1), (-1,1), (0,1), (1,-1), (1,0), (1,1)): # Go through all the neighbors 8 ways
-                    act_x, act_y = curr_x+neigh_x, curr_y+neigh_y
-                    if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: #If neighbor not in the graph and not passable, move on
-                        continue
+                else:
+                    for neigh_x, neigh_y in ((-1,0), (-1,-1), (0,-1), (-1,1), (0,1), (1,-1), (1,0), (1,1)): # Go through all the neighbors 8 ways
+                        #print(curr_y, curr_x)
+                        act_x, act_y = curr_x+neigh_x, curr_y+neigh_y
+                        if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: #If neighbor not in the graph and not passable, move on
+                            continue
+                        
+                        # Add up the cost of the neighbor and the current node
+                        edge_cost = self.cost[curr_y, curr_x]+ self.cost[act_y, act_x]
+                        # cost_mat[act_y, act_x] = edge_cost
+                        # Since it's ny*nx x ny*nx we need to properly shift it
+                        node = curr_y*self.nx + curr_x
+                        neighbor = act_y*self.nx + act_x
+    
+                        rows.append(node)
+                        columns.append(neighbor)
+                        weights.append(edge_cost)
                     
-                    # Add up the cost of the neighbor and the current node
-                    edge_cost = self.cost[curr_y, curr_x]+ self.cost[act_y, act_x]
-                    cost_mat[act_y, act_x] = edge_cost
-                    # Since it's ny*nx x ny*nx we need to properly shift it
-                    node = curr_y*self.nx + curr_x
-                    neighbor = act_y*self.nx + act_x
-
-                    #rows.append(node)
-                    #columns.append(neighbor)
-                    #weights.append(edge_cost)
-
-                    #rows.append(neighbor)
-                    #columns.append(node)
-                    #weights.append(edge_cost)
-
         sparse_graph = csr_matrix((weights, (rows, columns)), shape=(num_cells,num_cells))
 
         self.start = y * self.nx + x # Set start to the correct node, share it with path_to
-        self.dist, self.predec = dijkstra(csgraph=sparse_graph, directed=False, indices=self.start, return_predecessors=True)
+        self.dist, self.predec = dijkstra(csgraph=sparse_graph, directed=True, indices=self.start, return_predecessors=True)
+
+        print(np.unique(self.dist))
 
         # Reshape dist to be accurate to the actual shape
         self.dist = self.dist.reshape((self.ny, self.nx)) #Returns how far it is from the starting position
@@ -830,9 +849,6 @@ def rotate_to(theta, tol=0.01, time_limit=12.0):
     
     while(diff>tol and time_tracker<time_limit):
     
-        print(diff, tol)
-        print(time_tracker)
-    
         step()
         sense()
         
@@ -866,10 +882,19 @@ def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
     
     while(curr_time<time_limit):
         for i,j in path:
-            curr_time+=TIMESTEP
+            print(i,j)
+            #curr_time+=TIMESTEP
             
             step()
             sense()
+            
+            theta = np.atan2(i,j)
+
+            theta = wrap(theta)
+            
+            print(theta)
+            
+            rotated = rotate_to(theta)
             
             result = follow(path)
             if (result == "blocked"):
@@ -883,7 +908,6 @@ def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
         break
          
     if (curr_time<time_limit):
-       rotated = rotate_to(theta)
        print("path complete")
        return True
        
