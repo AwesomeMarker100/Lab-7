@@ -556,12 +556,15 @@ class Planner:
         rows=[]
         columns=[]
         weights=[]
- 
+
+        start_row, start_col = self.m.cell(x, y)
 
         for curr_y in range(self.ny):
             for curr_x in range(self.nx):
-                if not self.passable[curr_y, curr_x]:
+                if (curr_y, curr_x) != (start_row, start_col) and  not self.passable[curr_y, curr_x]:
                     continue #If not able to reach it, it's going to be 0 in the 2D graph
+
+                node_num = curr_y * self.nx + curr_x
 
                 for neigh_x_add, neigh_y_add in self.CARDINAL_NEIGHBORS:
                     act_x, act_y = curr_x + neigh_x_add, curr_y + neigh_y_add
@@ -569,16 +572,37 @@ class Planner:
                     if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: 
                         continue
 
+                    neighbor_node_num = act_y * self.nx + act_x
+
+                    move_cost = (self.cost[curr_y, curr_x]  + self.cost[act_y, act_x]) / 2
+
+                    rows.append(node_num)
+                    columns.append(neighbor_node_num)
+                    weights.append(move_cost)
+                    
+                for neigh_x_add, neigh_y_add in self.DIAGONAL_NEIGHBORS:
+                    act_x, act_y = curr_x + neigh_x_add, curr_y + neigh_y_add
+
+                    if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: 
+                        continue
+                    neighbor_node_num = act_y * self.nx + act_x
+
+                    #average * sqrt(2) diagonal cost
+                    move_cost = (self.cost[curr_y, curr_x] + self.cost[act_y, act_x]) / np.sqrt(2)
+
+                    rows.append(node_num)
+                    columns.append(neighbor_node_num)
+                    weights.append(move_cost)
 
 
         sparse_graph = csr_matrix((weights, (rows, columns)), shape=(num_cells,num_cells))
 
-        self.start = y * self.nx + x # Set start to the correct node, share it with path_to
+        self.start = start_row * self.nx + start_col # Set start to the correct node, share it with path_to
         self.dist, self.predec = dijkstra(csgraph=sparse_graph, directed=False, indices=self.start, return_predecessors=True)
 
         # Reshape dist to be accurate to the actual shape
         self.dist = self.dist.reshape((self.ny, self.nx)) #Returns how far it is from the starting position
-        # self.predec = self.predec.reshape((self.ny, self.nx)) #Returns the path to get to each cell from starting position
+        return self.dist
         
     def path_to(self, iy, ix):
         """TODO: path from the robot to cell (row iy, column ix) as a list of world (x, y)
@@ -588,7 +612,7 @@ class Planner:
 
         #well we are already there
         if ending_node == self.start: 
-            return None
+            return [self.start]
 
         path = []
 
@@ -599,7 +623,7 @@ class Planner:
 
         while curr_node != self.start:
             x = curr_node % self.nx
-            y = (curr_node - x)/self.nx
+            y = curr_node // self.nx #needs to be // for floor integer division
 
             path.append([x,y])
 
