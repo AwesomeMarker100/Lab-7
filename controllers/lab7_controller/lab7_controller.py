@@ -383,6 +383,8 @@ class VoxelMap:
         ok = (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
         return iy, ix, ok
 
+        
+
     def update(self, pose3d, pts):
         """Add one lidar scan to the map.
         pts = lidar points in the base frame (N x 3), pose3d = stretch.pose3d() of the same step.
@@ -398,8 +400,11 @@ class VoxelMap:
         # Slice the 3 columns into separate 1D views
         x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
         
-        non_self_pts = pts[(x<SELF_BOX[0]-0.13) | (x>SELF_BOX[1]+0.13) | (y<SELF_BOX[2]-0.13) | (y>SELF_BOX[3]+0.13)]
-        non_self_pts = pts[(x>-3) & (x<3) & (y>-3) & (y<3)] #Limit the radius of the scan to 3m
+        non_self_pts = pts[(x<SELF_BOX[0]) | (x>SELF_BOX[1]) | (y<SELF_BOX[2]) | (y>SELF_BOX[3])]
+        
+        x, y, z = non_self_pts[:, 0], non_self_pts[:, 1], non_self_pts[:, 2]
+        
+        non_self_pts = non_self_pts[((np.sqrt(x**2+y**2))<=3)] #Limit the radius of the scan to 3m
         
         lidarPtsWorld = to_world(non_self_pts, pose3d) # Get the pts in the world
         
@@ -453,25 +458,16 @@ class VoxelMap:
                     cell_y = (cells[row][0]).astype(np.int64)
                     if self.inside(cell_y, cell_x):
                         np.add.at(self.free_count, (cell_y, cell_x), 1)
-                        
-            else:
-                print(iy, ix)
-                
                 
 
+    OCCUPIED_HIT_THRESHOLD = 3
+    FREE_COUNT_THRESHOLD = OCCUPIED_HIT_THRESHOLD
 
     def occupied(self):
         """TODO: 2-D obstacle map (ny x nx, bool) from self.col_hits. Like the Lab 5 threshold:
         a few stray hits must not become obstacles."""
-        lidarPtsWorld = np.zeros([self.ny, self.nx], bool)
-        for ny in range(self.ny):
-            for nx in range(self.nx):
-                if self.col_hits[ny][nx]>=3:
-                    lidarPtsWorld[ny][nx] = True
-                else:
-                    lidarPtsWorld[ny][nx] = False
-                
-        return lidarPtsWorld
+
+        return self.col_hits >= self.OCCUPIED_HIT_THRESHOLD
 
 
     def top(self):
@@ -484,15 +480,8 @@ class VoxelMap:
 
     def free(self):
         """TODO: 2-D free-space map (ny x nx, bool). Cells never seen are unknown, not free."""
-        lidarPtsWorld = np.zeros([self.ny, self.nx], bool)
-        for ny in range(self.ny):
-            for nx in range(self.nx):
-                if self.free_count[ny][nx]>30 and self.col_hits[ny][nx]<3:
-                    lidarPtsWorld[ny][nx] = True
-                else:
-                    lidarPtsWorld[ny][nx] = False
-                
-        return lidarPtsWorld
+
+        return (self.free_count >= self.FREE_COUNT_THRESHOLD) & ~self.occupied() #~ is element NOT and & is element AND
 
     def voxels(self, min_hits=OBST_HITS):
         """Occupied voxels as an N x 3 array of (row, column, layer), only in occupied cells
@@ -540,6 +529,9 @@ class Planner:
         self.ny, self.nx = vmap.ny, vmap.nx
         self.dist = None
 
+    ADDITIONAL_COST_NEAR_OBJ = 30
+    CLOSE_OBJ_DIST = 0.1 #in meters NOT # of cells
+
     def update(self, r_lethal=R_LETHAL):
         """Build the planning map from the current map (vmap.occupied() and vmap.free()).
         TODO: compute and set
@@ -550,21 +542,25 @@ class Planner:
           self.clear     distance [m] from every cell to the nearest obstacle or unknown cell
           self.cost      cost of every cell (higher close to obstacles)
         """
-        COST_NEAR_OBJ=50 # Additional cost to prevent going near an object
+
         self.occ=self.m.occupied()
         self.free=self.m.free()
         self.free[self.occ==True]=False #Set to false if counted as both free and obs just to be safe
         
-        self.clear=ndimage.distance_transform_edt(self.free)
+        self.clear = ndimage.distance_transform_edt(self.free) * VOX #change from cell distances to distance distances
         
-        self.passable=self.free #Set equal to the free map for now
-        self.passable[self.clear<r_lethal]=False
+        self.passable = np.copy(self.free) #Set equal to the free map for now
+        self.passable[self.clear < r_lethal]=False
         self.cost = np.full((self.ny, self.nx), np.inf) # We want the cost of every cell - anything within the R_LETHAL amount of distance from an obstacle get COST_NEAR_OBJ
 
         # For anything near an obstacle, but passable still, add extra to the cost
         self.cost[self.free] = 1
 
-        self.cost[self.free & (self.clear <= r_lethal + 1)] += COST_NEAR_OBJ
+        self.cost[self.free & (self.clear <= r_lethal + self.CLOSE_OBJ_DIST)] += self.ADDITIONAL_COST_NEAR_OBJ
+
+
+    CARDINAL_NEIGHBORS = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    DIAGONAL_NEIGHBORS = [(-1, -1), (-1, 1), (1, -1), (1, 1)]
 
     def from_robot(self, x, y):
         """Shortest paths from the robot at world (x, y) to every cell (Dijkstra or A*).
@@ -578,47 +574,63 @@ class Planner:
         rows=[]
         columns=[]
         weights=[]
-        
-        # cost_mat = np.zeros_like(self.occ)
+
+        start_row, start_col = self.m.cell(x, y)
 
         for curr_y in range(self.ny):
             for curr_x in range(self.nx):
-                if not self.passable[curr_y, curr_x]:
+                if (curr_y, curr_x) != (start_row, start_col) and  not self.passable[curr_y, curr_x]:
                     continue #If not able to reach it, it's going to be 0 in the 2D graph
-                else:
-                    for neigh_x, neigh_y in ((-1,0), (-1,-1), (0,-1), (-1,1), (0,1), (1,-1), (1,0), (1,1)): # Go through all the neighbors 8 ways
-                        #print(curr_y, curr_x)
-                        act_x, act_y = curr_x+neigh_x, curr_y+neigh_y
-                        if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: #If neighbor not in the graph and not passable, move on
-                            continue
-                        
-                        # Add up the cost of the neighbor and the current node
-                        edge_cost = self.cost[curr_y, curr_x]+ self.cost[act_y, act_x]
-                        # cost_mat[act_y, act_x] = edge_cost
-                        # Since it's ny*nx x ny*nx we need to properly shift it
-                        node = curr_y*self.nx + curr_x
-                        neighbor = act_y*self.nx + act_x
-    
-                        rows.append(node)
-                        columns.append(neighbor)
-                        weights.append(edge_cost)
+
+                node_num = curr_y * self.nx + curr_x
+
+                for neigh_x_add, neigh_y_add in self.CARDINAL_NEIGHBORS:
+                    act_x, act_y = curr_x + neigh_x_add, curr_y + neigh_y_add
+
+                    if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: 
+                        continue
+
+                    neighbor_node_num = act_y * self.nx + act_x
+
+                    move_cost = (self.cost[curr_y, curr_x]  + self.cost[act_y, act_x]) / 2
+
+                    rows.append(node_num)
+                    columns.append(neighbor_node_num)
+                    weights.append(move_cost)
                     
+                for neigh_x_add, neigh_y_add in self.DIAGONAL_NEIGHBORS:
+                    act_x, act_y = curr_x + neigh_x_add, curr_y + neigh_y_add
+
+                    if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: 
+                        continue
+                    neighbor_node_num = act_y * self.nx + act_x
+
+                    #average * sqrt(2) diagonal cost
+                    move_cost = (self.cost[curr_y, curr_x] + self.cost[act_y, act_x]) / np.sqrt(2)
+
+                    rows.append(node_num)
+                    columns.append(neighbor_node_num)
+                    weights.append(move_cost)
+
+
         sparse_graph = csr_matrix((weights, (rows, columns)), shape=(num_cells,num_cells))
 
-        self.start = y * self.nx + x # Set start to the correct node, share it with path_to
-        self.dist, self.predec = dijkstra(csgraph=sparse_graph, directed=True, indices=self.start, return_predecessors=True)
-
-        print(np.unique(self.dist))
+        self.start = start_row * self.nx + start_col # Set start to the correct node, share it with path_to
+        self.dist, self.predec = dijkstra(csgraph=sparse_graph, directed=False, indices=self.start, return_predecessors=True)
 
         # Reshape dist to be accurate to the actual shape
         self.dist = self.dist.reshape((self.ny, self.nx)) #Returns how far it is from the starting position
-        # self.predec = self.predec.reshape((self.ny, self.nx)) #Returns the path to get to each cell from starting position
+        return self.dist
         
     def path_to(self, iy, ix):
         """TODO: path from the robot to cell (row iy, column ix) as a list of world (x, y)
         points, or None if that cell cannot be reached."""
 
         ending_node = iy*self.nx + ix
+
+        #well we are already there
+        if ending_node == self.start: 
+            return [self.m.center(iy, ix)]
 
         path = []
 
@@ -629,17 +641,16 @@ class Planner:
 
         while curr_node != self.start:
             x = curr_node % self.nx
-            y = (curr_node - x)/self.nx
+            y = curr_node // self.nx #needs to be // for floor integer division
 
             path.append([x,y])
 
             curr_node=self.predec[curr_node]
 
-        path.append(curr_node) #Append the start which will be the curr_node (hopefully)
-
         path.reverse()
         
-        print(path)
+        #convert to world coords before returning
+        path = [self.m.center(row, col) for (col, row) in path]
 
         return path
 
@@ -750,12 +761,12 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     
         robot_x, robot_y, _ = stretch.pose()
     
-        dist = np.lingalg.norm(np.array([x,y])-np.array([robot_x, robot_y]))
+        dist = np.linalg.norm(np.array([x,y])-np.array([robot_x, robot_y]))
     
         counter = 0 #Number of steps, once we get to around ~10 steps and it can't be reached, time out
     
         # First check if point is an obstacle and if so return blocked
-        cell_x, cell_y=vmap.cell(x,y)
+        (cell_x, cell_y)=vmap.cell(x,y)
         
         occupied=vmap.occupied()
         
@@ -788,7 +799,7 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
             
             robot_x, robot_y, _ = stretch.pose() #Get new pose everytime to get new distance
             
-            dist = np.lingalg.norm(np.array([x,y])-np.array([robot_x, robot_y]))
+            dist = np.linalg.norm(np.array([x,y])-np.array([robot_x, robot_y]))
         
         
         if(counter<=20):
@@ -849,6 +860,9 @@ def rotate_to(theta, tol=0.01, time_limit=12.0):
     
     while(diff>tol and time_tracker<time_limit):
     
+        print(diff, tol)
+        print(time_tracker)
+    
         step()
         sense()
         
@@ -876,25 +890,17 @@ def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
     # Get the waypoints to get to x,y from Dijkstra
     plan()
     
-    path = planner.path_to(x,y)
+    (cell_x, cell_y) = vmap.cell(x,y)
+    path = planner.path_to(cell_x,cell_y)
     
     curr_time=0.0
     
     while(curr_time<time_limit):
         for i,j in path:
-            print(i,j)
-            #curr_time+=TIMESTEP
+            curr_time+=TIMESTEP
             
             step()
             sense()
-            
-            theta = np.atan2(i,j)
-
-            theta = wrap(theta)
-            
-            print(theta)
-            
-            rotated = rotate_to(theta)
             
             result = follow(path)
             if (result == "blocked"):
@@ -908,6 +914,7 @@ def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
         break
          
     if (curr_time<time_limit):
+       rotated = rotate_to(theta)
        print("path complete")
        return True
        
