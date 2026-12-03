@@ -668,19 +668,15 @@ def obstacle_points(pts):
 def footprint_dist(px, py):
     """TODO: distance of each point (base frame)  to the robot's outline (ROBOT_FOOTPRINT);
     0 for points inside it. Return an array."""
-    
-    # Not sure about this one
-    
-    dist_from_robot=0
-    
-    robot_x, robot_y, _ = stretch.pose()
-    for x,y in zip(px,py):
-        if (x>=ROBOT_FOOTPRINT[0] and x<=ROBOT_FOOTPRINT[1] and y>=ROBOT_FOOTPRINT[2] and y<=ROBOT_FOOTPRINT[3]):
-            continue
-        else:
-            dist_from_robot=np.linalg.norm(np.linalg.norm(np.array([x,y])-np.array([robot_x, robot_y])))
+        
+    #clip px and py values to the rectangle so we can get closest point on rectangle 
+    clipped_x = np.clip(px, a_min=ROBOT_FOOTPRINT[0], a_max=ROBOT_FOOTPRINT[1])
+    clipped_y = np.clip(py, a_min=ROBOT_FOOTPRINT[2], a_max=ROBOT_FOOTPRINT[3])
 
-    return dist_from_robot
+
+    #use hypot to get the distance of each point to the clipped version which is the closest point on rectangle
+    return np.hypot(px - clipped_x, py - clipped_y)
+
 
 def robust_min(d, k=3):
     """k-th smallest value of array d (9.0 if d has fewer than k values).
