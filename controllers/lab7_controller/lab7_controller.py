@@ -806,42 +806,40 @@ def back_off(dist=0.12):
                 break
     stretch.stop()
 
+OMEGA_MIN = 0.13 #rad / s
+OMEGA_MAX = 1.5 #rad / s
 
 def rotate_to(theta, tol=0.01, time_limit=12.0):
     """TODO: turn in place to the world heading theta [rad]."""
     curr_x, curr_y, _ = stretch.pose() #get the pose of robot
     
-    curr_theta = np.atan2(curr_y, curr_x)
+    heading = stretch.pose()[2]
     
-    diff = np.abs(curr_theta-theta)
+    diff = np.abs(wrap(heading - theta))
     
-    time_tracker=0.0 # Track the time
+    time_began = robot.getTime() # Track the time
 
     turnmultiplier = 0.4
 
-    bearing = theta-curr_theta
+    bearing = theta - heading
     bearing = wrap(bearing)
     
-    while(diff>tol and time_tracker<time_limit):
-    
-        print(diff, tol)
-        print(time_tracker)
-    
+    while(diff > tol and robot.getTime() - time_began < time_limit):
         step()
         sense()
-        
-        time_tracker+=TIMESTEP
-        
-        v=0.0
-        omega = turnmultiplier * bearing
-        
-        stretch.drive(v, omega)
-        
-    if (diff<=tol):
-        return True
-       
-    else:
-        return False
+
+        turnDirection = np.sign(bearing)
+        stretch.drive(0, turnDirection * max(OMEGA_MIN, min(abs(turnmultiplier * bearing), OMEGA_MAX)))
+
+        heading = stretch.pose()[2]
+        bearing = wrap(theta - heading)
+
+        diff = np.abs(bearing)
+
+    stretch.drive(0, 0)
+
+    return diff <= tol
+
 
 def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
     """TODO: plan with the current map and drive to world (x, y), then turn to theta if given.
