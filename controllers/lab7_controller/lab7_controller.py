@@ -612,7 +612,7 @@ class Planner:
 
         #well we are already there
         if ending_node == self.start: 
-            return [self.start]
+            return [self.m.center(iy, ix)]
 
         path = []
 
@@ -629,11 +629,10 @@ class Planner:
 
             curr_node=self.predec[curr_node]
 
-        path.append(curr_node) #Append the start which will be the curr_node (hopefully)
-
         path.reverse()
         
-        print(path)
+        #convert to world coords before returning
+        path = [self.m.center(row, col) for (col, row) in path]
 
         return path
 
