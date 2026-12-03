@@ -656,27 +656,13 @@ def plan(r_lethal=R_LETHAL):
 def obstacle_points(pts):
     """TODO: x, y (base frame) of the lidar points (N x 3, base frame) that the robot could
     hit while driving. Return two arrays (px, py)."""
-    
-    # Turn all the points to world
-    pose3d = stretch.pose3d()
 
-    w= to_world(pts, pose3d)
+    if pts is None: 
+        return np.empty(0), np.empty(0)
     
-    world_to_base_pts_x, world_to_base_pts_y, world_to_base_pts_z = w[:, 0], w[:, 1], w[:, 2]
-    #Initalize 2 empty arrays to get the obstacles that could get hit
-    px=[]
-    py=[]
-    
-    # Figure out if they're obstacles
-    occupied=vmap.occupied()
-    for x in world_to_base_pts_x:
-        for y in world_to_base_pts_y:
-            act_cell = vmap.cell(x,y)
-            if occupied[act_cell]:
-                px.append(x)
-                py.append(y)
-        
-    return px, py
+    mask = ((pts[:, 2] >= FLOOR_Z) & (pts[:, 2] <= ROBOT_HEIGHT)) & ((pts[:, 0] <= SELF_BOX[0]) | (pts[:, 0] >= SELF_BOX[1]) | ((pts[:, 1] <= SELF_BOX[2]) | (pts[:, 1] >= SELF_BOX[3])))
+
+    return pts[mask, 0], pts[mask, 1]
 
 
 def footprint_dist(px, py):
