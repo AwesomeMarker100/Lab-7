@@ -395,69 +395,51 @@ class VoxelMap:
         Watch out for points that hit the robot itself (SELF_BOX).
         EXTRA CREDIT: also count the hits per voxel in self.hits (3-D map).
         """
-        global LIDAR_POS
-        
-        # Slice the 3 columns into separate 1D views
-        x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
-        
-        non_self_pts = pts[(x<SELF_BOX[0]) | (x>SELF_BOX[1]) | (y<SELF_BOX[2]) | (y>SELF_BOX[3])]
-        
-        x, y, z = non_self_pts[:, 0], non_self_pts[:, 1], non_self_pts[:, 2]
-        
-        non_self_pts = non_self_pts[((np.sqrt(x**2+y**2))<=3)] #Limit the radius of the scan to 3m
-        
-        lidarPtsWorld = to_world(non_self_pts, pose3d) # Get the pts in the world
-        
+        lidarPtsWorld = to_world(pts, pose3d) # Get the pts in the world
         self_x, self_y = pose3d[0][0], pose3d[0][1] # Get the x y points of the robot position
         robot_pts = self.cell(self_x, self_y) # Outputs a tuple of the robot cell on the map
-        
-        LIDAR_POS_WORLD=to_world(LIDAR_POS, pose3d) # Get the LiDAR pose to compare the heights with
-        
-        in_map = self._index(lidarPtsWorld[:, 0], lidarPtsWorld[:, 1])
 
-        lidarPtsWorld = lidarPtsWorld[in_map[2]]
-        
-        for x,y,z in lidarPtsWorld:
+
+        for base_lidar_pt, world_lidar_pt in zip(pts, lidarPtsWorld):
+
+            base_x, base_y, base_z = base_lidar_pt
+            x, y, _ = world_lidar_pt
+
             iy, ix, ok = self._index(x, y) # Get the pts on the map
-            if z<MAP_TOP and z>FLOOR_Z and ok: # Check for hit points
-                np.add.at(self.col_hits, (iy[ok], ix[ok]), 1) # Is it a hit?
+
+            if ((base_x < SELF_BOX[0] or base_x > SELF_BOX[1]) or (base_y < SELF_BOX[2] or base_y > SELF_BOX[3])) and (base_z >= FLOOR_Z and base_z <= ROBOT_HEIGHT) and ok and (np.sqrt(base_x**2+base_y**2)<3):
+                np.add.at(self.col_hits, (iy[ok], ix[ok]), 1)
                 
-                if z<LIDAR_POS_WORLD[2]:
-                    #Count the cells it passed over before hitting the floor
-                    robot = np.array([robot_pts[0], robot_pts[1]])
-                    end = np.array([iy, ix])
-                    
-                    #Every cell is 0.05 meters apart
-                    dist = np.linalg.norm(robot-end)
-                    steps = int(dist/VOX) + 1
-                    
-                    cells = np.linspace(robot, end, num=steps)
-                    
-                    for row in range(len(cells)):
-                        cell_x = (cells[row][1]).astype(np.int64)
-                        cell_y = (cells[row][0]).astype(np.int64)
-                        if self.inside(cell_y, cell_x) and (iy, ix) != (cell_y,cell_x) :
-                            np.add.at(self.free_count, (cell_y, cell_x), 1)
-                        
-            elif ok and z<=FLOOR_Z:
                 #Count the cells it passed over before hitting the floor
                 robot = np.array([robot_pts[0], robot_pts[1]])
                 end = np.array([iy, ix])
                 
-                #Every cell is 0.05 meters apart
-                dist = np.linalg.norm(robot-end)
-                steps = int(dist/VOX) + 1
-                
-                cells = np.linspace(robot, end, num=steps)
+                num_steps = int(np.linalg.norm(robot-end)) + 1
 
-                # cells = np.floor(points/VOX).astype(np.int64)   
-                # print(cells[0]) 
+                cells = np.linspace(robot, end, num_steps)
                 
                 for row in range(len(cells)):
-                    cell_x = (cells[row][1]).astype(np.int64)
-                    cell_y = (cells[row][0]).astype(np.int64)
-                    if self.inside(cell_y, cell_x):
-                        np.add.at(self.free_count, (cell_y, cell_x), 1)
+                    x = int(round((cells[row][1]))) 
+                    y = int(round((cells[row][0])))
+
+                    if self.inside(y, x) and (iy, ix) != (y,x) :
+                        np.add.at(self.free_count, (y, x), 1)
+                        
+            elif ok and base_z <= FLOOR_Z and (np.sqrt(base_x**2+base_y**2)<3):
+                #Count the cells it passed over before hitting the floor
+                robot = np.array([robot_pts[0], robot_pts[1]])
+                end = np.array([iy, ix])
+                
+                num_steps = int(np.linalg.norm(robot-end)) + 1
+                
+                cells = np.linspace(robot, end, num_steps)
+                
+                for row in range(len(cells)):
+                    x = int(round((cells[row][1])))
+                    y = int(round((cells[row][0])))
+                    if self.inside(y, x):
+                        np.add.at(self.free_count, (y, x), 1)
+                
                 
 
     OCCUPIED_HIT_THRESHOLD = 3
@@ -674,45 +656,27 @@ def plan(r_lethal=R_LETHAL):
 def obstacle_points(pts):
     """TODO: x, y (base frame) of the lidar points (N x 3, base frame) that the robot could
     hit while driving. Return two arrays (px, py)."""
-    
-    # Turn all the points to world
-    pose3d = stretch.pose3d()
 
-    w= to_world(pts, pose3d)
+    if pts is None: 
+        return np.empty(0), np.empty(0)
     
-    world_to_base_pts_x, world_to_base_pts_y, world_to_base_pts_z = w[:, 0], w[:, 1], w[:, 2]
-    #Initalize 2 empty arrays to get the obstacles that could get hit
-    px=[]
-    py=[]
-    
-    # Figure out if they're obstacles
-    occupied=vmap.occupied()
-    for x in world_to_base_pts_x:
-        for y in world_to_base_pts_y:
-            act_cell = vmap.cell(x,y)
-            if occupied[act_cell]:
-                px.append(x)
-                py.append(y)
-        
-    return px, py
+    mask = ((pts[:, 2] >= FLOOR_Z) & (pts[:, 2] <= ROBOT_HEIGHT)) & ((pts[:, 0] <= SELF_BOX[0]) | (pts[:, 0] >= SELF_BOX[1]) | ((pts[:, 1] <= SELF_BOX[2]) | (pts[:, 1] >= SELF_BOX[3])))
+
+    return pts[mask, 0], pts[mask, 1]
 
 
 def footprint_dist(px, py):
     """TODO: distance of each point (base frame)  to the robot's outline (ROBOT_FOOTPRINT);
     0 for points inside it. Return an array."""
-    
-    # Not sure about this one
-    
-    dist_from_robot=0
-    
-    robot_x, robot_y, _ = stretch.pose()
-    for x,y in zip(px,py):
-        if (x>=ROBOT_FOOTPRINT[0] and x<=ROBOT_FOOTPRINT[1] and y>=ROBOT_FOOTPRINT[2] and y<=ROBOT_FOOTPRINT[3]):
-            continue
-        else:
-            dist_from_robot=np.linalg.norm(np.linalg.norm(np.array([x,y])-np.array([robot_x, robot_y])))
+        
+    #clip px and py values to the rectangle so we can get closest point on rectangle 
+    clipped_x = np.clip(px, a_min=ROBOT_FOOTPRINT[0], a_max=ROBOT_FOOTPRINT[1])
+    clipped_y = np.clip(py, a_min=ROBOT_FOOTPRINT[2], a_max=ROBOT_FOOTPRINT[3])
 
-    return dist_from_robot
+
+    #use hypot to get the distance of each point to the clipped version which is the closest point on rectangle
+    return np.hypot(px - clipped_x, py - clipped_y)
+
 
 def robust_min(d, k=3):
     """k-th smallest value of array d (9.0 if d has fewer than k values).
@@ -747,6 +711,11 @@ def mark_obstacle(px, py):
         if has_3d:
             vmap.hits[iy, ix, 2] = min(60000, int(vmap.hits[iy, ix, 2]) + 1000)
 
+FRONT_STOP_GAP = 0.08 #in meters
+PROGRESS_WINDOW = 20 #number of steps or points we can look forward when determining closest pt index to avoid U-turn issues
+LOOKAHEAD_DIST = 0.35 #in meters
+
+TURN_GAIN = 1
 
 def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     """Drive along a list of world (x, y) points.
@@ -755,58 +724,67 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     touching it) or 'timeout'. Call step() and sense() every iteration.
     """
     print("i'm following")
-    for x,y in path:
-        speedmultiplier=0.3
-        turnmultiplier=0.4
+
+    #check if path is empty or even exists and if not then return early
+    if path is None or len(path) == 0: 
+        stretch.drive(0, 0) #stop wheels
+        return 'blocked'
+
+    path_arr = np.array(path)
+    time_start = robot.getTime()
+
+    last_closest_path_idx = 0
     
-        robot_x, robot_y, _ = stretch.pose()
-    
-        dist = np.linalg.norm(np.array([x,y])-np.array([robot_x, robot_y]))
-    
-        counter = 0 #Number of steps, once we get to around ~10 steps and it can't be reached, time out
-    
-        # First check if point is an obstacle and if so return blocked
-        (cell_x, cell_y)=vmap.cell(x,y)
-        
-        occupied=vmap.occupied()
-        
-        if occupied[cell_x, cell_y]:
+    while True:
+        #check if timed out
+        if time_limit is not None and robot.getTime() - time_start >= time_limit: 
+            stretch.drive(0, 0)
+            return 'timeout'
+
+        step()
+        sense()
+
+        cur_x, cur_y, cur_heading = stretch.pose()
+        dist_arr = np.hypot(path_arr[:, 0] - cur_x, path_arr[:, 1] - cur_y)
+
+        #check if reached
+        if dist_arr[-1] <= tol: 
+            stretch.drive(0, 0)
+            return 'reached'
+
+        #check if blocked
+        front_gap, _ = gaps_front_rear(*obstacle_points(last_pts))
+
+        if front_gap < FRONT_STOP_GAP: 
+            stretch.drive(0, 0)
             return 'blocked'
 
-        while(dist > tol and counter<20):
+
+        dist_arr_slice = dist_arr[last_closest_path_idx : last_closest_path_idx + PROGRESS_WINDOW]
+        last_closest_path_idx += np.argmin(dist_arr_slice) #check from current progress index forward (we only go forward)
+
+        #lookahead_arr is a True (1) / False (0) array that says whether a certain pt is outside of LOOKAHEAD_DIST
+        #we use np.argmax() since True maps to 1 and False maps to 0 so it will give us the nearest index for which we are outside of LOOKAHEAD_DIST
+        lookahead_arr = dist_arr[last_closest_path_idx:] >= LOOKAHEAD_DIST
+
+
+        lookahead_pt_idx = last_closest_path_idx + np.argmax(lookahead_arr) if np.any(lookahead_arr) else len(path_arr) - 1
+        
+        target_pt_x, target_pt_y = path_arr[lookahead_pt_idx]
+        bearing = wrap(np.atan2(target_pt_y - cur_y, target_pt_x - cur_x) - cur_heading)
+
+        omega = min(abs(TURN_GAIN * bearing), OMEGA_MAX) * np.sign(bearing) #don't forget the sign! 
+        v = v_max * np.clip(np.cos(bearing), min=0, max=None)
+
+        stretch.drive(v, omega)
             
-            step()
-            sense()
-            
-            counter+=1
-            
-            v = speedmultiplier * dist
-            omega = 0.0 #Only allow it to travel straight to simplify everything
-            v = min(v, v_max)
-            
-            travel_distance = TIMESTEP*v
-            
-            # Check for an obstacle that's in the way
-            next_x = robot_x + travel_distance
-            next_y = robot_y + travel_distance
-            
-            next_cell_x, next_cell_y = vmap.cell(next_x, next_y)
-            
-            if occupied[next_cell_x, next_cell_y]:
-                return 'blocked'
-            
-            stretch.drive(v, omega)
-            
-            robot_x, robot_y, _ = stretch.pose() #Get new pose everytime to get new distance
-            
-            dist = np.linalg.norm(np.array([x,y])-np.array([robot_x, robot_y]))
+
         
         
-        if(counter<=20):
-            return 'reached'
-            
-        else:
-            return 'timeout'
+             
+
+                                                                                                               
+    
 
 def fresh_scan():
     """Wait (up to ~10 steps) for the next lidar scan and return it (base frame, N x 3).
@@ -842,89 +820,77 @@ def back_off(dist=0.12):
                 break
     stretch.stop()
 
+OMEGA_MIN = 0.13 #rad / s
+OMEGA_MAX = 1.5 #rad / s
 
 def rotate_to(theta, tol=0.01, time_limit=12.0):
     """TODO: turn in place to the world heading theta [rad]."""
     curr_x, curr_y, _ = stretch.pose() #get the pose of robot
     
-    curr_theta = np.atan2(curr_y, curr_x)
+    heading = stretch.pose()[2]
     
-    diff = np.abs(curr_theta-theta)
+    diff = np.abs(wrap(heading - theta))
     
-    time_tracker=0.0 # Track the time
+    time_began = robot.getTime() # Track the time
 
-    turnmultiplier = 0.4
+    turnmultiplier = 0.5
 
-    bearing = theta-curr_theta
+    bearing = theta - heading
     bearing = wrap(bearing)
     
-    while(diff>tol and time_tracker<time_limit):
-    
-        print(diff, tol)
-        print(time_tracker)
-    
+    while(diff > tol and robot.getTime() - time_began < time_limit):
         step()
-        sense()
+        sense()  
+
+        turnDirection = np.sign(bearing)
+        stretch.drive(0, turnDirection * max(OMEGA_MIN, min(abs(turnmultiplier * bearing), OMEGA_MAX)))
+
+        heading = stretch.pose()[2]
+        bearing = wrap(theta - heading)
+
+        diff = np.abs(bearing)
         
-        time_tracker+=TIMESTEP
-        
-        v=0.0
-        omega = turnmultiplier * bearing
-        
-        stretch.drive(v, omega)
-        
-    if (diff<=tol):
-        return True
-       
-    else:
-        return False
+        print (diff)
+
+    # stretch.drive(0, 0)
+
+    return diff <= tol
+
 
 def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
     """TODO: plan with the current map and drive to world (x, y), then turn to theta if given.
     Handle a blocked path (the map changes as the robot drives). Return True if the robot got
     there, False otherwise. time_limit [s] is for each attempt."""
 
-    # Get the robot's pose
-    curr_pos_x, curr_pos_y, _ = stretch.pose()
-    
-    # Get the waypoints to get to x,y from Dijkstra
-    plan()
-    
-    (cell_x, cell_y) = vmap.cell(x,y)
-    path = planner.path_to(cell_x,cell_y)
-    
-    curr_time=0.0
-    
-    while(curr_time<time_limit):
-        for i,j in path:
-            curr_time+=TIMESTEP
+    for attempt in range(attempts): #Attempt to go to the waypoint 6 times at most
+        plan()
+        cell_y, cell_x = vmap.cell(x,y)
+        path = planner.path_to(cell_y,cell_x) #Pass in the world coordinates
+        
+        if path is None:
+            print("No path found")
+            return False
             
-            step()
-            sense()
+        result = follow(path, time_limit=time_limit)
+        
+        if result == 'reached':
+            print('reached')
+            if theta is not None:
+                rotate_to(theta, tol=0.05)
+            return True
             
-            result = follow(path)
-            if (result == "blocked"):
-                for i in range(attempts):
-                    if (result == 'blocked'):
-                        mark_obstacle(i,j)
-                        upd_path = planner.path_to(x,y)
-                        result=follow(upd_path)
-                    else:
-                        break
-        break
-         
-    if (curr_time<time_limit):
-       rotated = rotate_to(theta)
-       print("path complete")
-       return True
-       
-    else:
-       return False
-              
+        elif result == 'blocked': # We must replan
+            print('blocked')
+        
+            curr_pos_x, curr_pos_y, angle = stretch.pose() #Need to consider angle since not straight
             
+            dist = 0.3
             
+            mark_obstacles(curr_pos_x + d*cos(angle), curr_pos_y+d*sin(angle))
             
-    
+        #Timeout just needs to retry until its attempts run on
+        
+    return False
     
 
 
