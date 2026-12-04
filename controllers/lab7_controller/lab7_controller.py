@@ -711,6 +711,11 @@ def mark_obstacle(px, py):
         if has_3d:
             vmap.hits[iy, ix, 2] = min(60000, int(vmap.hits[iy, ix, 2]) + 1000)
 
+FRONT_STOP_GAP = 0.08 #in meters
+PROGRESS_WINDOW = 20 #number of steps or points we can look forward when determining closest pt index to avoid U-turn issues
+LOOKAHEAD_DIST = 0.35 #in meters
+
+TURN_GAIN = 1
 
 def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     """Drive along a list of world (x, y) points.
@@ -719,58 +724,67 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     touching it) or 'timeout'. Call step() and sense() every iteration.
     """
     print("i'm following")
-    for x,y in path:
-        speedmultiplier=0.3
-        turnmultiplier=0.4
+
+    #check if path is empty or even exists and if not then return early
+    if path is None or len(path) == 0: 
+        stretch.drive(0, 0) #stop wheels
+        return 'blocked'
+
+    path_arr = np.array(path)
+    time_start = robot.getTime()
+
+    last_closest_path_idx = 0
     
-        robot_x, robot_y, _ = stretch.pose()
-    
-        dist = np.linalg.norm(np.array([x,y])-np.array([robot_x, robot_y]))
-    
-        counter = 0 #Number of steps, once we get to around ~10 steps and it can't be reached, time out
-    
-        # First check if point is an obstacle and if so return blocked
-        cell_x, cell_y=vmap.cell(x,y)
-        
-        occupied=vmap.occupied()
-        
-        if occupied[cell_x, cell_y]:
+    while True:
+        #check if timed out
+        if time_limit is not None and robot.getTime() - time_start >= time_limit: 
+            stretch.drive(0, 0)
+            return 'timeout'
+
+        step()
+        sense()
+
+        cur_x, cur_y, cur_heading = stretch.pose()
+        dist_arr = np.hypot(path_arr[:, 0] - cur_x, path_arr[:, 1] - cur_y)
+
+        #check if reached
+        if dist_arr[-1] <= tol: 
+            stretch.drive(0, 0)
+            return 'reached'
+
+        #check if blocked
+        front_gap, _ = gaps_front_rear(*obstacle_points(last_pts))
+
+        if front_gap < FRONT_STOP_GAP: 
+            stretch.drive(0, 0)
             return 'blocked'
 
-        while(dist > tol and counter<20):
+
+        dist_arr_slice = dist_arr[last_closest_path_idx : last_closest_path_idx + PROGRESS_WINDOW]
+        last_closest_path_idx += np.argmin(dist_arr_slice) #check from current progress index forward (we only go forward)
+
+        #lookahead_arr is a True (1) / False (0) array that says whether a certain pt is outside of LOOKAHEAD_DIST
+        #we use np.argmax() since True maps to 1 and False maps to 0 so it will give us the nearest index for which we are outside of LOOKAHEAD_DIST
+        lookahead_arr = dist_arr[last_closest_path_idx:] >= LOOKAHEAD_DIST
+
+
+        lookahead_pt_idx = last_closest_path_idx + np.argmax(lookahead_arr) if np.any(lookahead_arr) else len(path_arr) - 1
+        
+        target_pt_x, target_pt_y = path_arr[lookahead_pt_idx]
+        bearing = wrap(np.atan2(target_pt_y - cur_y, target_pt_x - cur_x) - cur_heading)
+
+        omega = min(abs(TURN_GAIN * bearing), OMEGA_MAX) * np.sign(bearing) #don't forget the sign! 
+        v = v_max * np.clip(np.cos(bearing), min=0, max=None)
+
+        stretch.drive(v, omega)
             
-            step()
-            sense()
-            
-            counter+=1
-            
-            v = speedmultiplier * dist
-            omega = 0.0 #Only allow it to travel straight to simplify everything
-            v = min(v, v_max)
-            
-            travel_distance = TIMESTEP*v
-            
-            # Check for an obstacle that's in the way
-            next_x = robot_x + travel_distance
-            next_y = robot_y + travel_distance
-            
-            next_cell_x, next_cell_y = vmap.cell(next_x, next_y)
-            
-            if occupied[next_cell_x, next_cell_y]:
-                return 'blocked'
-            
-            stretch.drive(v, omega)
-            
-            robot_x, robot_y, _ = stretch.pose() #Get new pose everytime to get new distance
-            
-            dist = np.linalg.norm(np.array([x,y])-np.array([robot_x, robot_y]))
+
         
         
-        if(counter<=20):
-            return 'reached'
-            
-        else:
-            return 'timeout'
+             
+
+                                                                                                               
+    
 
 def fresh_scan():
     """Wait (up to ~10 steps) for the next lidar scan and return it (base frame, N x 3).
