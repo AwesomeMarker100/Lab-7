@@ -395,50 +395,69 @@ class VoxelMap:
         Watch out for points that hit the robot itself (SELF_BOX).
         EXTRA CREDIT: also count the hits per voxel in self.hits (3-D map).
         """
-        lidarPtsWorld = to_world(pts, pose3d) # Get the pts in the world
+        global LIDAR_POS
+        
+        # Slice the 3 columns into separate 1D views
+        x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+        
+        non_self_pts = pts[(x<SELF_BOX[0]) | (x>SELF_BOX[1]) | (y<SELF_BOX[2]) | (y>SELF_BOX[3])]
+        
+        x, y, z = non_self_pts[:, 0], non_self_pts[:, 1], non_self_pts[:, 2]
+        
+        non_self_pts = non_self_pts[(np.sqrt(x**2+y**2)>-3) & (np.sqrt(x**2+y**2)<3)] #Limit the radius of the scan to 3m
+        
+        lidarPtsWorld = to_world(non_self_pts, pose3d) # Get the pts in the world
+        
         self_x, self_y = pose3d[0][0], pose3d[0][1] # Get the x y points of the robot position
         robot_pts = self.cell(self_x, self_y) # Outputs a tuple of the robot cell on the map
+        
+        LIDAR_POS_WORLD=to_world(LIDAR_POS, pose3d) # Get the LiDAR pose to compare the heights with
+        
+        in_map = self._index(lidarPtsWorld[:, 0], lidarPtsWorld[:, 1])
 
-
-        for base_lidar_pt, world_lidar_pt in zip(pts, lidarPtsWorld):
-
-            base_x, base_y, base_z = base_lidar_pt
-            x, y, _ = world_lidar_pt
-
+        lidarPtsWorld = lidarPtsWorld[in_map[2]]
+        
+        for x,y,z in lidarPtsWorld:
             iy, ix, ok = self._index(x, y) # Get the pts on the map
-
-            if ((base_x < SELF_BOX[0] or base_x > SELF_BOX[1]) or (base_y < SELF_BOX[2] or base_y > SELF_BOX[3])) and (base_z >= FLOOR_Z and base_z <= ROBOT_HEIGHT) and ok and (np.sqrt(base_x**2+base_y**2)<3):
-                np.add.at(self.col_hits, (iy[ok], ix[ok]), 1)
+            if z<MAP_TOP and z>FLOOR_Z and ok: # Check for hit points
+                np.add.at(self.col_hits, (iy[ok], ix[ok]), 1) # Is it a hit?
                 
-                #Count the cells it passed over before hitting the floor
-                robot = np.array([robot_pts[0], robot_pts[1]])
-                end = np.array([iy, ix])
-                
-                num_steps = int(np.linalg.norm(robot-end)) + 1
-
-                cells = np.linspace(robot, end, num_steps)
-                
-                for row in range(len(cells)):
-                    x = int(round((cells[row][1]))) 
-                    y = int(round((cells[row][0])))
-
-                    if self.inside(y, x) and (iy, ix) != (y,x) :
-                        np.add.at(self.free_count, (y, x), 1)
+                if z<LIDAR_POS_WORLD[2]:
+                    #Count the cells it passed over before hitting the floor
+                    robot = np.array([robot_pts[0], robot_pts[1]])
+                    end = np.array([iy, ix])
+                    
+                    #Every cell is 0.05 meters apart
+                    dist = np.linalg.norm(robot-end)
+                    steps = int(dist/VOX) + 1
+                    
+                    cells = np.linspace(robot, end, num=steps)
+                    
+                    for row in range(len(cells)):
+                        cell_x = (cells[row][1]).astype(np.int64)
+                        cell_y = (cells[row][0]).astype(np.int64)
+                        if self.inside(cell_y, cell_x) and (iy, ix) != (cell_y,cell_x) :
+                            np.add.at(self.free_count, (cell_y, cell_x), 1)
                         
-            elif ok and base_z <= FLOOR_Z and (np.sqrt(base_x**2+base_y**2)<3):
+            elif ok and z<=FLOOR_Z:
                 #Count the cells it passed over before hitting the floor
                 robot = np.array([robot_pts[0], robot_pts[1]])
                 end = np.array([iy, ix])
                 
-                num_steps = int(np.linalg.norm(robot-end)) + 1
+                #Every cell is 0.05 meters apart
+                dist = np.linalg.norm(robot-end)
+                steps = int(dist/VOX) + 1
                 
-                cells = np.linspace(robot, end, num_steps)
+                cells = np.linspace(robot, end, num=steps)
+
+                # cells = np.floor(points/VOX).astype(np.int64)   
+                # print(cells[0]) 
                 
                 for row in range(len(cells)):
-                    x = int(round((cells[row][1])))
-                    y = int(round((cells[row][0])))
-                    if self.inside(y, x):
-                        np.add.at(self.free_count, (y, x), 1)
+                    cell_x = (cells[row][1]).astype(np.int64)
+                    cell_y = (cells[row][0]).astype(np.int64)
+                    if self.inside(cell_y, cell_x):
+                        np.add.at(self.free_count, (cell_y, cell_x), 1)
                 
                 
 
@@ -852,7 +871,7 @@ def rotate_to(theta, tol=0.01, time_limit=12.0):
         
         print (diff)
 
-    # stretch.drive(0, 0)
+    stretch.drive(0, 0)
 
     return diff <= tol
 
