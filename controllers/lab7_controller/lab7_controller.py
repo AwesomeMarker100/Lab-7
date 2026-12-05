@@ -384,7 +384,7 @@ class VoxelMap:
         return iy, ix, ok
 
         
-
+    #Claude was used to help speedup update since it used a pretty hefty loop prior and the numpy array functions speed it up considerably
     def update(self, pose3d, pts):
         """Add one lidar scan to the map.
         pts = lidar points in the base frame (N x 3), pose3d = stretch.pose3d() of the same step.
@@ -397,50 +397,56 @@ class VoxelMap:
         """
         lidarPtsWorld = to_world(pts, pose3d) # Get the pts in the world
         self_x, self_y = pose3d[0][0], pose3d[0][1] # Get the x y points of the robot position
-        robot_pts = self.cell(self_x, self_y) # Outputs a tuple of the robot cell on the map
 
+        bx, by = pts[:, 0], pts[:, 1]        # base frame: for the robot's own body box
+        wz = lidarPtsWorld[:, 2]              # world height above the floor (includes roll/pitch)
 
-        for base_lidar_pt, world_lidar_pt in zip(pts, lidarPtsWorld):
+        in_self_mask =(bx > SELF_BOX[0]) & (bx < SELF_BOX[1]) & (by > SELF_BOX[2]) & (by < SELF_BOX[3])
+        is_obstacle_mask = ~in_self_mask & (wz >= FLOOR_Z) & (wz <= ROBOT_HEIGHT)
+        is_floor_mask = ~in_self_mask & (wz < FLOOR_Z)
 
-            base_x, base_y, base_z = base_lidar_pt
-            x, y, _ = world_lidar_pt
+        world_x, world_y = lidarPtsWorld[:, 0], lidarPtsWorld[:, 1]
+        iy, ix, ok = self._index(world_x, world_y)
 
-            iy, ix, ok = self._index(x, y) # Get the pts on the map
+        hit_mask = is_obstacle_mask & ok
+        np.add.at(self.col_hits, (iy[hit_mask], ix[hit_mask]), 1)
 
-            if ((base_x < SELF_BOX[0] or base_x > SELF_BOX[1]) or (base_y < SELF_BOX[2] or base_y > SELF_BOX[3])) and (base_z >= FLOOR_Z and base_z <= ROBOT_HEIGHT) and ok:
-                np.add.at(self.col_hits, (iy[ok], ix[ok]), 1)
-                
-                #Count the cells it passed over before hitting the floor
-                robot = np.array([robot_pts[0], robot_pts[1]])
-                end = np.array([iy, ix])
-                
-                num_steps = int(np.linalg.norm(robot-end)) + 1
+        ray_mask = is_obstacle_mask | is_floor_mask
+        ray_end_x, ray_end_y = world_x[ray_mask], world_y[ray_mask]
+        ray_hits_floor = is_floor_mask[ray_mask]
 
-                cells = np.linspace(robot, end, num_steps)
-                
-                for row in range(len(cells)):
-                    x = int(round((cells[row][1]))) 
-                    y = int(round((cells[row][0])))
+        dist = np.hypot(ray_end_x - self_x, ray_end_y - self_y)
+        dist = np.maximum(dist, 1e-6)
 
-                    if self.inside(y, x) and (iy, ix) != (y,x) :
-                        np.add.at(self.free_count, (y, x), 1)
-                        
-            elif ok and base_z <= FLOOR_Z:
-                #Count the cells it passed over before hitting the floor
-                robot = np.array([robot_pts[0], robot_pts[1]])
-                end = np.array([iy, ix])
-                
-                num_steps = int(np.linalg.norm(robot-end)) + 1
-                
-                cells = np.linspace(robot, end, num_steps)
-                
-                for row in range(len(cells)):
-                    x = int(round((cells[row][1])))
-                    y = int(round((cells[row][0])))
-                    if self.inside(y, x):
-                        np.add.at(self.free_count, (y, x), 1)
-                
-                
+        #gets us a fraction representing percentage of free space over entirety of ray
+        end_free_frac = np.where(ray_hits_floor, 1.0, np.clip((dist - VOX) / dist, 0.0, 1.0))
+        
+        if len(dist) == 0:   # no usable rays in this scan
+            return
+
+        num_raypt_samples = int(np.ceil(dist.max() / (VOX / 2))) + 1 #use longest ray to determine number of samples to pick for each ray
+        t_range = np.linspace(0.0, 1.0, num_raypt_samples)
+
+        frac = end_free_frac[:, None] * t_range[None, :]  
+
+        # get world (x, y) of every sample on a ray
+        sample_x = self_x + (ray_end_x - self_x)[:, None] * frac
+        sample_y = self_y + (ray_end_y - self_y)[:, None] * frac
+
+        # get cell number of every sample per ray where -1 indicates sample is outside the map
+        s_iy, s_ix, s_ok = self._index(sample_x, sample_y)
+        n_cells = self.nx * self.ny
+        cell_id = np.where(s_ok, s_iy * self.nx + s_ix, -1)
+
+        # count each cell once per ray: along a ray, repeats of a cell sit next to each other,
+        # so keep a sample only if its cell differs from the previous sample's cell (no sorting)
+        new_cell = np.ones(cell_id.shape, dtype=bool)
+        new_cell[:, 1:] = cell_id[:, 1:] != cell_id[:, :-1]
+        keep = new_cell & s_ok
+
+        # number of rays through each cell -> add to free_count
+        counts = np.bincount(cell_id[keep], minlength=n_cells)
+        self.free_count += counts.reshape(self.ny, self.nx).astype(np.int32)
 
     OCCUPIED_HIT_THRESHOLD = 3
     FREE_COUNT_THRESHOLD = OCCUPIED_HIT_THRESHOLD
@@ -552,12 +558,19 @@ class Planner:
         #Dijkstra - needs adjacency matrix to represent graph
         # We need to make it a square with each node and its neighbors
         num_cells = self.nx*self.ny
+        cost_copy = np.copy(self.cost)
+
 
         rows=[]
         columns=[]
         weights=[]
 
         start_row, start_col = self.m.cell(x, y)
+
+        #if start cost is inf, then every path will be inf and robot won't go anywhere
+        if cost_copy[start_row, start_col] == np.inf:
+            cost_copy[start_row, start_col] = 1
+
 
         for curr_y in range(self.ny):
             for curr_x in range(self.nx):
@@ -574,7 +587,7 @@ class Planner:
 
                     neighbor_node_num = act_y * self.nx + act_x
 
-                    move_cost = (self.cost[curr_y, curr_x]  + self.cost[act_y, act_x]) / 2
+                    move_cost = (cost_copy[curr_y, curr_x]  + cost_copy[act_y, act_x]) / 2
 
                     rows.append(node_num)
                     columns.append(neighbor_node_num)
@@ -588,7 +601,7 @@ class Planner:
                     neighbor_node_num = act_y * self.nx + act_x
 
                     #average * sqrt(2) diagonal cost
-                    move_cost = (self.cost[curr_y, curr_x] + self.cost[act_y, act_x]) / np.sqrt(2)
+                    move_cost = (cost_copy[curr_y, curr_x] + cost_copy[act_y, act_x]) / np.sqrt(2)
 
                     rows.append(node_num)
                     columns.append(neighbor_node_num)
@@ -609,6 +622,10 @@ class Planner:
         points, or None if that cell cannot be reached."""
 
         ending_node = iy*self.nx + ix
+
+        #Ending Node is not even inside the map!
+        if not self.m.inside(iy, ix):
+            return None 
 
         #well we are already there
         if ending_node == self.start: 
@@ -723,7 +740,6 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     'reached' (within tol of the last point), 'blocked' (an obstacle is too close: stop before
     touching it) or 'timeout'. Call step() and sense() every iteration.
     """
-    print("i'm following")
 
     #check if path is empty or even exists and if not then return early
     if path is None or len(path) == 0: 
@@ -755,9 +771,6 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
         #check if blocked
         front_gap, _ = gaps_front_rear(*obstacle_points(last_pts))
 
-        if front_gap < FRONT_STOP_GAP: 
-            stretch.drive(0, 0)
-            return 'blocked'
 
 
         dist_arr_slice = dist_arr[last_closest_path_idx : last_closest_path_idx + PROGRESS_WINDOW]
@@ -769,12 +782,18 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
 
 
         lookahead_pt_idx = last_closest_path_idx + np.argmax(lookahead_arr) if np.any(lookahead_arr) else len(path_arr) - 1
-        
+
         target_pt_x, target_pt_y = path_arr[lookahead_pt_idx]
         bearing = wrap(np.atan2(target_pt_y - cur_y, target_pt_x - cur_x) - cur_heading)
 
         omega = min(abs(TURN_GAIN * bearing), OMEGA_MAX) * np.sign(bearing) #don't forget the sign! 
         v = v_max * np.clip(np.cos(bearing), min=0, max=None)
+
+        
+        #not enough front distance and we want to go forward
+        if front_gap < FRONT_STOP_GAP and v > 0: 
+            stretch.drive(0, 0)
+            return 'blocked'
 
         stretch.drive(v, omega)
             
@@ -860,43 +879,43 @@ def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
     Handle a blocked path (the map changes as the robot drives). Return True if the robot got
     there, False otherwise. time_limit [s] is for each attempt."""
 
-    # Get the robot's pose
-    curr_pos_x, curr_pos_y, _ = stretch.pose()
-    
-    # Get the waypoints to get to x,y from Dijkstra
-    plan()
-    
-    path = planner.path_to(x,y)
-    
-    curr_time=0.0
-    
-    while(curr_time<time_limit):
-        for i,j in path:
-            curr_time+=TIMESTEP
-            
-            step()
-            sense()
-            
-            result = follow(path)
-            if (result == "blocked"):
-                for i in range(attempts):
-                    if (result == 'blocked'):
-                        mark_obstacle(i,j)
-                        upd_path = planner.path_to(x,y)
-                        result=follow(upd_path)
-                    else:
-                        break
-        break
-         
-    if (curr_time<time_limit):
-       rotated = rotate_to(theta)
-       print("path complete")
-       return True
-       
-    else:
-       return False
-              
-            
+    for attempt in range(attempts): 
+        plan()
+        path = planner.path_to(*vmap.cell(x, y))
+
+        #we cannot reach the goal position
+        if path is None: 
+            viz['path'] = None
+            log('No path to the goal position!')
+            return False
+
+        #explicitly set path end to goal
+        path[-1] = (x, y) 
+        viz['path'] = path
+
+        follow_result = follow(path, tol=tol, time_limit=time_limit)
+
+        #don't need separate branch for timeout, it'll just go to next attempt
+        if follow_result == 'reached': 
+            viz['path'] = None
+            if theta is not None: 
+                rotate_to(theta)
+            return True
+        
+        elif follow_result == 'blocked': 
+            px, py = obstacle_points(last_pts)
+
+            distances = footprint_dist(px, py) # in meters
+            close_to_robot_mask = distances < 0.15
+
+            px_close, py_close = px[close_to_robot_mask], py[close_to_robot_mask]
+            mark_obstacle(px_close, py_close)
+
+            back_off()
+
+    viz['path'] = None
+    log(f'Gave up after {attempts} attempts!')
+    return False
             
             
     
