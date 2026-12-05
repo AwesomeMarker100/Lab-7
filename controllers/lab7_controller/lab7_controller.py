@@ -80,6 +80,8 @@ V_MAX = 0.26                   # [m/s] top driving speed
 LIFT_TRAVEL = 0.22             # lift height while driving (gripper stowed, see stow())
 WRIST_STOW = math.pi - 0.3     # wrist yaw that tucks the gripper above the base
 # Add your own parameters (thresholds, gains, speeds, ...) here.
+MAP_NEAR_IGNORE = 0.45         # [m] obstacle hits closer than this to the robot are not mapped.
+                               #if we don't use this then the robot boxes (rings) itself into a prison for which it cannot escape sadly 
 
 viz = dict(path=None, targets=None, obj=None, phase='starting', last=-1.0)
 
@@ -383,9 +385,10 @@ class VoxelMap:
         ok = (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
         return iy, ix, ok
 
-    OCCUPIED_HIT_THRESHOLD = 3
-    FREE_COUNT_THRESHOLD = OCCUPIED_HIT_THRESHOLD
-
+        
+    # Claude was used to help speedup update since it used a pretty hefty loop prior and the numpy array functions speed it up considerably
+    # prior we were having issues by using multiple for loops and asked on Piazza about this issue and were informed that we would need to get rid of those loops
+    # We knew what we wanted out of it, just needed help with figuring out all the masking as we all have little experience with this
     def update(self, pose3d, pts):
         """Add one lidar scan to the map.
         pts = lidar points in the base frame (N x 3), pose3d = stretch.pose3d() of the same step.
@@ -396,85 +399,73 @@ class VoxelMap:
         Watch out for points that hit the robot itself (SELF_BOX).
         EXTRA CREDIT: also count the hits per voxel in self.hits (3-D map).
         """
-        global LIDAR_POS
+        lidarPtsWorld = to_world(pts, pose3d) # Get the pts in the world
+        self_x, self_y = pose3d[0][0], pose3d[0][1] # Get the x y points of the robot position
+
+        bx, by = pts[:, 0], pts[:, 1]        # base frame: for the robot's own body box (only care about x, y)
+        wz = lidarPtsWorld[:, 2]              # world height above the floor (includes roll/pitch), originally used bz but not te4chnically accurate since it will pitch/roll up 
+
+        in_self_mask =(bx > SELF_BOX[0]) & (bx < SELF_BOX[1]) & (by > SELF_BOX[2]) & (by < SELF_BOX[3])
+        near_robot_mask = np.hypot(bx, by) < MAP_NEAR_IGNORE   # too close to trust as a map obstacle
+        is_obstacle_mask = ~in_self_mask & ~near_robot_mask & (wz >= FLOOR_Z) & (wz <= ROBOT_HEIGHT)
+        is_floor_mask = ~in_self_mask & (wz < FLOOR_Z)
+
+        world_x, world_y = lidarPtsWorld[:, 0], lidarPtsWorld[:, 1]
+        iy, ix, ok = self._index(world_x, world_y)
+
+        hit_mask = is_obstacle_mask & ok
+        np.add.at(self.col_hits, (iy[hit_mask], ix[hit_mask]), 1)
+
+        ray_mask = is_obstacle_mask | is_floor_mask
+        ray_end_x, ray_end_y = world_x[ray_mask], world_y[ray_mask]
+        ray_hits_floor = is_floor_mask[ray_mask]
+
+        dist = np.hypot(ray_end_x - self_x, ray_end_y - self_y)
+        dist = np.maximum(dist, 1e-6)
+
+        #gets us a fraction representing percentage of free space over entirety of ray
+        end_free_frac = np.where(ray_hits_floor, 1.0, np.clip((dist - VOX) / dist, 0.0, 1.0))
         
-        x, y = pts[:, 0], pts[:, 1]
-        keep = ((x < SELF_BOX[0]-0.2) | (x > SELF_BOX[1]+0.2) |
-                (y < SELF_BOX[2]-0.2) | (y > SELF_BOX[3]+0.2)) & (np.hypot(x, y) < 5) # Find the points we want to keep based on radius and if it's in ths self box
-        pts = pts[keep]
-        if len(pts) == 0: # If no points are left after filtering, return
+        if len(dist) == 0:   # no usable rays in this scan
             return
 
-        w = to_world(pts, pose3d) 
-        iy, ix, ok = self._index(w[:, 0], w[:, 1])
-        w, iy, ix = w[ok], iy[ok], ix[ok]
-        if len(w) == 0: # If no points are left after checking if in the map, return
-            return
-        z = w[:, 2]
-        lidar_z = to_world(LIDAR_POS, pose3d)[2]
+        num_raypt_samples = int(np.ceil(dist.max() / (VOX / 2))) + 1 #use longest ray to determine number of samples to pick for each ray
+        t_range = np.linspace(0.0, 1.0, num_raypt_samples)
 
-        is_hit = (z < MAP_TOP) & (z > FLOOR_Z) # Check to see if it's a hit based on if it ended before FLOOR_Z, but still in the height max
-        is_floor = z <= FLOOR_Z # Check to see if the hit was on the floor
+        frac = end_free_frac[:, None] * t_range[None, :]  
 
-        # obstacle evidence
-        np.add.at(self.col_hits, (iy[is_hit], ix[is_hit]), 1) #Add 1 hit if it's a hit
+        # get world (x, y) of every sample on a ray
+        sample_x = self_x + (ray_end_x - self_x)[:, None] * frac
+        sample_y = self_y + (ray_end_y - self_y)[:, None] * frac
 
-        # rays that carve free space: floor returns (include end cell)
-        # and obstacle hits below the lidar (exclude the end cell)
-        ray = is_floor | (is_hit & (z < lidar_z))
-        if not ray.any():
-            return
+        # get cell number of every sample per ray where -1 indicates sample is outside the map
+        s_iy, s_ix, s_ok = self._index(sample_x, sample_y)
+        n_cells = self.nx * self.ny
+        cell_id = np.where(s_ok, s_iy * self.nx + s_ix, -1)
 
-        ray_y, ray_x = iy[ray], ix[ray] # Position of the ray
-        include_end = is_floor[ray] # Only include the end cell if it's a floor hit
-        rob_y, rob_x = self.cell(pose3d[0][0], pose3d[0][1]) # Position of us
+        # count each cell once per ray: along a ray, repeats of a cell sit next to each other,
+        # so keep a sample only if its cell differs from the previous sample's cell (no sorting)
+        new_cell = np.ones(cell_id.shape, dtype=bool)
+        new_cell[:, 1:] = cell_id[:, 1:] != cell_id[:, :-1]
+        keep = new_cell & s_ok
 
-        cy_list = [] # Get the list of y coords that ray passes through
-        cx_list = [] # Get the list of x coords that ray passes through
+        # number of rays through each cell -> add to free_count
+        counts = np.bincount(cell_id[keep], minlength=n_cells)
+        self.free_count += counts.reshape(self.ny, self.nx).astype(np.int32)
 
-        # Go through each ray and get the cells it passes through
-        for i in range(len(ray_y)):
-            steps = max(abs(ray_y[i] - rob_y), abs(ray_x[i] - rob_x)) + 1
+    OCCUPIED_HIT_THRESHOLD = 3
+    FREE_COUNT_THRESHOLD = OCCUPIED_HIT_THRESHOLD
 
-            cy = np.rint(np.linspace(rob_y, ray_y[i], steps)).astype(int) # Using steps to get the cells that the ray passes through (y coords)
-            cx = np.rint(np.linspace(rob_x, ray_x[i], steps)).astype(int) # Using steps to get the cells that the ray passes through (x coords)
-
-            # If the ray hits an obstacle, don't include the end cell
-            if not include_end[i]:
-                cy = cy[:-1]
-                cx = cx[:-1]
-
-            cy_list.extend(cy)
-            cx_list.extend(cx)
-
-        cy = np.array(cy_list)
-        cx = np.array(cx_list)
-
-        # Only keep cells that are inside the map
-        ok = ((cy >= 0) & (cy < self.ny) &
-              (cx >= 0) & (cx < self.nx))
-
-        cy = cy[ok]
-        cx = cx[ok]
-
-        # Count how many times each cell was seen as free
-        counts = np.bincount(
-            cy * self.nx + cx,
-            minlength=self.ny * self.nx
-        )
-
-        # Reshape to use for the free count
-        counts = counts.reshape(self.ny, self.nx)
-
-        # Add the counts to the free count
-        self.free_count += counts.astype(np.int32)
-            
+    # a cell's hits must also be at least this fraction of the times rays passed through it as free:
+    # mitigates a few hits turning into an obstacle if it was marked free a million times at a later point
+    #it's basically an extra "evidence" metric that adds some leniency
+    OCCUPIED_FREE_RATIO = 0.005
 
     def occupied(self):
         """TODO: 2-D obstacle map (ny x nx, bool) from self.col_hits. Like the Lab 5 threshold:
         a few stray hits must not become obstacles."""
 
-        return self.col_hits >= self.OCCUPIED_HIT_THRESHOLD
+        return (self.col_hits >= self.OCCUPIED_HIT_THRESHOLD) & (self.col_hits >= self.OCCUPIED_FREE_RATIO * self.free_count)
 
 
     def top(self):
@@ -551,7 +542,8 @@ class Planner:
         """
 
         self.occ=self.m.occupied()
-        self.free = self.m.free() & ~self.occ
+        self.free=self.m.free()
+        self.free[self.occ==True]=False #Set to false if counted as both free and obs just to be safe
         
         self.clear = ndimage.distance_transform_edt(self.free) * VOX #change from cell distances to distance distances
         
@@ -564,14 +556,15 @@ class Planner:
 
         self.cost[self.free & (self.clear <= r_lethal + self.CLOSE_OBJ_DIST)] += self.ADDITIONAL_COST_NEAR_OBJ
 
-        rr, rc = self.m.cell(*stretch.pose()[:2])
-        y0, y1 = max(0, rr - 2), min(self.ny, rr + 3)
-        x0, x1 = max(0, rc - 2), min(self.nx, rc + 3)
-        self.passable[y0:y1, x0:x1] |= self.free[y0:y1, x0:x1]
-
 
     CARDINAL_NEIGHBORS = [(-1, 0), (1, 0), (0, -1), (0, 1)]
     DIAGONAL_NEIGHBORS = [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+    ESCAPE_ZONE_RADIUS = 8 #free cells within this many cells of start can be gone through without being passable which is good for "tight" spots, measured in CELLS
+
+    ESCAPE_ZONE_COST = 100
+
+    TIGHT_ZONE_COST = 100   # extra cost of "tight" cells: free, at least R_TIGHT but less than r_lethal from obstacles
+                            # (lets paths squeeze through narrow doorways, only when there is no roomier way)
 
     def from_robot(self, x, y):
         """Shortest paths from the robot at world (x, y) to every cell (Dijkstra or A*).
@@ -581,6 +574,8 @@ class Planner:
         #Dijkstra - needs adjacency matrix to represent graph
         # We need to make it a square with each node and its neighbors
         num_cells = self.nx*self.ny
+        cost_copy = np.copy(self.cost)
+
 
         rows=[]
         columns=[]
@@ -588,9 +583,30 @@ class Planner:
 
         start_row, start_col = self.m.cell(x, y)
 
+        in_escape_zone = np.zeros(shape=(self.ny, self.nx), dtype=bool)
+
+        escape_row_start, escape_row_end = max(0, start_row  - self.ESCAPE_ZONE_RADIUS), start_row + self.ESCAPE_ZONE_RADIUS + 1
+        
+        escape_col_start, escape_col_end = max(0, start_col - self.ESCAPE_ZONE_RADIUS), start_col + self.ESCAPE_ZONE_RADIUS + 1
+
+        in_escape_zone[escape_row_start:escape_row_end, escape_col_start:escape_col_end] = self.free[escape_row_start:escape_row_end, escape_col_start:escape_col_end]
+        cost_copy[in_escape_zone & ~self.passable] += self.ESCAPE_ZONE_COST
+
+        # tight tier: free cells with at least R_TIGHT clearance that are not passable (e.g. narrow doorways)
+        in_tight_zone = self.free & (self.clear >= R_TIGHT) & ~self.passable & ~in_escape_zone
+        cost_copy[in_tight_zone] += self.TIGHT_ZONE_COST
+
+        walkable = self.passable | in_escape_zone | in_tight_zone
+
+
+        #if start cost is inf, then every path will be inf and robot won't go anywhere
+        if cost_copy[start_row, start_col] == np.inf:
+            cost_copy[start_row, start_col] = 1
+
+
         for curr_y in range(self.ny):
             for curr_x in range(self.nx):
-                if (curr_y, curr_x) != (start_row, start_col) and  not self.passable[curr_y, curr_x]:
+                if (curr_y, curr_x) != (start_row, start_col) and not walkable[curr_y, curr_x]:
                     continue #If not able to reach it, it's going to be 0 in the 2D graph
 
                 node_num = curr_y * self.nx + curr_x
@@ -598,12 +614,12 @@ class Planner:
                 for neigh_x_add, neigh_y_add in self.CARDINAL_NEIGHBORS:
                     act_x, act_y = curr_x + neigh_x_add, curr_y + neigh_y_add
 
-                    if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: 
+                    if not self.m.inside(act_y, act_x) or not walkable[act_y, act_x]: 
                         continue
 
                     neighbor_node_num = act_y * self.nx + act_x
 
-                    move_cost = (self.cost[curr_y, curr_x]  + self.cost[act_y, act_x]) / 2
+                    move_cost = (cost_copy[curr_y, curr_x]  + cost_copy[act_y, act_x]) / 2
 
                     rows.append(node_num)
                     columns.append(neighbor_node_num)
@@ -612,12 +628,12 @@ class Planner:
                 for neigh_x_add, neigh_y_add in self.DIAGONAL_NEIGHBORS:
                     act_x, act_y = curr_x + neigh_x_add, curr_y + neigh_y_add
 
-                    if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: 
+                    if not self.m.inside(act_y, act_x) or not walkable[act_y, act_x]: 
                         continue
                     neighbor_node_num = act_y * self.nx + act_x
 
                     #average * sqrt(2) diagonal cost
-                    move_cost = (self.cost[curr_y, curr_x] + self.cost[act_y, act_x]) / np.sqrt(2)
+                    move_cost = (cost_copy[curr_y, curr_x] + cost_copy[act_y, act_x]) / np.sqrt(2)
 
                     rows.append(node_num)
                     columns.append(neighbor_node_num)
@@ -627,7 +643,7 @@ class Planner:
         sparse_graph = csr_matrix((weights, (rows, columns)), shape=(num_cells,num_cells))
 
         self.start = start_row * self.nx + start_col # Set start to the correct node, share it with path_to
-        self.dist, self.predec = dijkstra(csgraph=sparse_graph, directed=True, indices=self.start, return_predecessors=True)
+        self.dist, self.predec = dijkstra(csgraph=sparse_graph, directed=False, indices=self.start, return_predecessors=True)
 
         # Reshape dist to be accurate to the actual shape
         self.dist = self.dist.reshape((self.ny, self.nx)) #Returns how far it is from the starting position
@@ -637,10 +653,11 @@ class Planner:
         """TODO: path from the robot to cell (row iy, column ix) as a list of world (x, y)
         points, or None if that cell cannot be reached."""
 
-        if not np.isfinite(self.dist[iy, ix]):
-            return None
-
         ending_node = iy*self.nx + ix
+
+        #Ending Node is not even inside the map!
+        if not self.m.inside(iy, ix):
+            return None 
 
         #well we are already there
         if ending_node == self.start: 
@@ -649,6 +666,9 @@ class Planner:
         path = []
 
         curr_node = ending_node
+
+        if curr_node != self.start and self.predec[curr_node] == -9999:
+            return None
 
         while curr_node != self.start:
             x = curr_node % self.nx
@@ -742,7 +762,7 @@ def mark_obstacle(px, py):
 
 FRONT_STOP_GAP = 0.08 #in meters
 PROGRESS_WINDOW = 20 #number of steps or points we can look forward when determining closest pt index to avoid U-turn issues
-LOOKAHEAD_DIST = 0.2 #in meters
+LOOKAHEAD_DIST = 0.35 #in meters
 
 TURN_GAIN = 1
 
@@ -752,7 +772,6 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     'reached' (within tol of the last point), 'blocked' (an obstacle is too close: stop before
     touching it) or 'timeout'. Call step() and sense() every iteration.
     """
-    print("i'm following")
 
     #check if path is empty or even exists and if not then return early
     if path is None or len(path) == 0: 
@@ -781,6 +800,11 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
             stretch.drive(0, 0)
             return 'reached'
 
+        #check if blocked
+        front_gap, _ = gaps_front_rear(*obstacle_points(last_pts))
+
+
+
         dist_arr_slice = dist_arr[last_closest_path_idx : last_closest_path_idx + PROGRESS_WINDOW]
         last_closest_path_idx += np.argmin(dist_arr_slice) #check from current progress index forward (we only go forward)
 
@@ -790,28 +814,28 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
 
 
         lookahead_pt_idx = last_closest_path_idx + np.argmax(lookahead_arr) if np.any(lookahead_arr) else len(path_arr) - 1
-        
+
         target_pt_x, target_pt_y = path_arr[lookahead_pt_idx]
         bearing = wrap(np.atan2(target_pt_y - cur_y, target_pt_x - cur_x) - cur_heading)
 
         omega = min(abs(TURN_GAIN * bearing), OMEGA_MAX) * np.sign(bearing) #don't forget the sign! 
-        v = v_max * max(0.0, np.cos(bearing))
+        v = v_max * np.clip(np.cos(bearing), min=0, max=None)
 
-        front_gap, _ = gaps_front_rear(*obstacle_points(last_pts))
-
-        if v > 0.01 and front_gap < FRONT_STOP_GAP:
+        
+        #not enough front distance and we want to go forward
+        if front_gap < FRONT_STOP_GAP and v > 0: 
             stretch.drive(0, 0)
             return 'blocked'
 
-        if abs(bearing) > 0.7:
-            front_gap, rear_gap = gaps_front_rear(*obstacle_points(last_pts))
-
-            if rear_gap < 0.33:
-                stretch.drive(0, 0)
-                return 'blocked'
-
         stretch.drive(v, omega)
             
+
+        
+        
+             
+
+                                                                                                               
+    
 
 def fresh_scan():
     """Wait (up to ~10 steps) for the next lidar scan and return it (base frame, N x 3).
@@ -847,34 +871,39 @@ def back_off(dist=0.12):
                 break
     stretch.stop()
 
-OMEGA_MIN = 0.13   # rad/s
-OMEGA_MAX = 0.5    # rad/s
+OMEGA_MIN = 0.13 #rad / s
+OMEGA_MAX = 1.5 #rad / s
 
-def rotate_to(theta, tol=0.05, time_limit=12.0, gain=3.0):
-    """Turn in place to the world heading theta [rad]."""
-    t0 = robot.getTime()
+def rotate_to(theta, tol=0.01, time_limit=12.0):
+    """TODO: turn in place to the world heading theta [rad]."""
+    curr_x, curr_y, _ = stretch.pose() #get the pose of robot
+    
+    heading = stretch.pose()[2]
+    
+    diff = np.abs(wrap(heading - theta))
+    
+    time_began = robot.getTime() # Track the time
 
-    while robot.getTime() - t0 < time_limit:
+    turnmultiplier = 0.4
+
+    bearing = theta - heading
+    bearing = wrap(bearing)
+    
+    while(diff > tol and robot.getTime() - time_began < time_limit):
         step()
         sense()
 
-        err = wrap(theta - stretch.pose()[2])
-        if abs(err) <= tol:
-            stretch.drive(0, 0)
-            return True
+        turnDirection = np.sign(bearing)
+        stretch.drive(0, turnDirection * max(OMEGA_MIN, min(abs(turnmultiplier * bearing), OMEGA_MAX)))
 
-        w = np.clip(gain * abs(err), OMEGA_MIN, OMEGA_MAX)
-        stretch.drive(0, np.sign(err) * w)
-        
-        # Necessary for the far right 
-        # px, py = obstacle_points(last_pts)
-        # near = footprint_dist(px, py) < 0.3
-        # if near.any():
-            # mark_obstacle(px[near], py[near])
-            # back_off()
+        heading = stretch.pose()[2]
+        bearing = wrap(theta - heading)
+
+        diff = np.abs(bearing)
 
     stretch.drive(0, 0)
-    return False
+
+    return diff <= tol
 
 
 def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
@@ -882,41 +911,46 @@ def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
     Handle a blocked path (the map changes as the robot drives). Return True if the robot got
     there, False otherwise. time_limit [s] is for each attempt."""
 
-    for attempt in range(attempts): #Attempt to go to the waypoint 6 times at most
+    for attempt in range(attempts): 
         plan()
-        cell_y, cell_x = vmap.cell(x,y)
-        path = planner.path_to(cell_y,cell_x) #Pass in the world coordinates
-        
-        if path is None:
-            print("No path found")
+        path = planner.path_to(*vmap.cell(x, y))
+
+        #we cannot reach the goal position
+        if path is None: 
+            viz['path'] = None
+            log('No path to the goal position!')
             return False
-            
-        result = follow(path, time_limit=time_limit)
-        
-        if result == 'reached':
-            print('reached')
-            if theta is not None:
-                rotate_to(theta, tol=0.05)
+
+        #explicitly set path end to goal
+        path[-1] = (x, y) 
+        viz['path'] = path
+
+        follow_result = follow(path, tol=tol, time_limit=time_limit)
+
+        #don't need separate branch for timeout, it'll just go to next attempt
+        if follow_result == 'reached': 
+            viz['path'] = None
+            if theta is not None: 
+                rotate_to(theta)
             return True
-            
-        elif result == 'blocked':
-            px, py = obstacle_points(last_pts)
-            near = footprint_dist(px, py) < 0.3
-            if near.any():
-                mark_obstacle(px[near], py[near])
-            back_off()
-            
-        else:
-            # Necessary for the far right 
-            px, py = obstacle_points(last_pts)
-            near = footprint_dist(px, py) < 0.3
-            if near.any():
-                mark_obstacle(px[near], py[near])
-                back_off()
-            
-        #Timeout just needs to retry until its attempts run on
         
+        elif follow_result == 'blocked': 
+            px, py = obstacle_points(last_pts)
+
+            distances = footprint_dist(px, py) # in meters
+            close_to_robot_mask = distances < 0.15
+
+            px_close, py_close = px[close_to_robot_mask], py[close_to_robot_mask]
+            mark_obstacle(px_close, py_close)
+
+            back_off()
+
+    viz['path'] = None
+    log(f'Gave up after {attempts} attempts!')
     return False
+            
+            
+    
     
 
 
@@ -1071,14 +1105,100 @@ def check_map():
 def rect_fit(pts):
     """TODO: minimum-area rectangle around 2-D points (N x 2).
     Return (cx, cy, angle_of_long_axis in [0, pi), length, width)."""
-    assert False, 'TODO (PART 4): rect_fit is not implemented yet'
+    pts = np.asarray(pts, dtype=float)
+    
+    length = len(pts)
+    if length == 0: # Nothing is here
+        return 0, 0, 0, 0, 0
+    elif length == 1: # If there's only one point we know what the angle is
+        return pts[0][0], pts[0][1], 0, 0, 0
+    elif length == 2: # If there's two points then we can do the math to get the angle between them
+        mid_point = 0.5 * (pts[0] + pts[1])
+        diff = pts[1] - pts[0]
+        long_axis = math.atan2(diff[1], diff[0]) % math.pi
+     
+        return mid_point[0], mid_point[1], long_axis, np.hypot(diff[1], diff[0]), 0 # we don't know the width
+    
+    min = None
+    # Check all the different orientations that the rectangle can be at from 0 to pi/2
+    # It's pi/2 because there is technically a short and long side on "both" sides
+    # Therefore we can go from 0 to pi/2 and check every 0.5 degrees which is more accurate than every 1 degree
+    for orientation in np.linspace(0, np.pi/2, 180, endpoint=False):
+        # Get the cos and sin of the orientation
+        co, si = np.cos(orientation), np.sin(orientation)
+        
+        
+        along_ori = pts[:, 0] * co + pts[:, 1] * si # coordinate along direction the actual orientation
+        other_ori = -pts[:, 0] * si + pts[:, 1] * co # coordinate along the other side (90 degrees)
+        
+        
+        area = (along_ori.max() - along_ori.min()) * (other_ori.max() - other_ori.min()) # Don't know which side is longer
+        if min is None or area < min[0]: # If it takes up less area this is the new min
+            min = (area, orientation, along_ori.min(), along_ori.max(), other_ori.min(), other_ori.max())
+
+    # After checking all orientations, move on and figure out which one is longe/shorter
+    # Also find the center point
+    _, final_orientation, along_min, along_max, opp_min, opp_max = min # Don't need area, but we do need the maxes
+    co, si = np.cos(final_orientation), np.sin(final_orientation)
+    along_center, opp_center = (along_min + along_min) / 2, (opp_min + opp_max) / 2
+    center_x = along_center * co - opp_center * si
+    center_y = along_center * si + opp_center * co
+
+    diff1 = along_max - along_min
+    diff2 = opp_max - opp_min
+    # Figure out which one is the long side
+    if diff1 >= diff2:
+        length, width, angle = diff1, diff2, final_orientation
+    else:
+        length, width, angle = diff2, diff1, final_orientation + np.pi / 2 # If the other side is the long one just add 90 degrees
+        
+    return center_x, center_y, angle % np.pi, length, width
 
 
 def object_candidates():
     """TODO: world (x, y) of the places in the map that could be the pick object, most likely
     first. (vmap.top() gives obstacle heights if you built the 3-D map, else None.)"""
-    assert False, 'TODO (PART 4): object_candidates is not implemented yet'
+    # We need to check our occupied and free to determine whether there could possibly be a block there
+    
+    # 0.06, 0.14, 0.25) # pick object: width, length, height [m] (it stands on the floor)
+    
+    area_cells = (OBJECT_SIZE[0] * OBJECT_SIZE[1]) / VOX**2 # Total number of cells for the area
+    min_cells = 2 # Least amount of cells is 2 b/c of 0.14 at 45 degrees is 0.1 (so it barely fits)
+    max_cells = int(1.25 * area_cells) # Max is at most double, but shouldn't ever happen
 
+    occ = vmap.occupied()
+    labels, num_objects = ndimage.label(occ, structure=np.ones((3, 3)))
+    
+    # Create a list of the candidate points
+    candidates = []
+    
+    # Go through all the objects
+    for obj in range(num_objects):
+    
+        rows, cols = np.where(labels == obj)
+        # If not in the range, we don't want it
+        if not (min_cells <= len(rows) <= max_cells):
+            continue
+
+        pts = np.array([vmap.center(row, col) for row, col in zip(rows, cols)])
+        center_x, center_y, angle, length, width = rect_fit(pts)
+        length += VOX
+        width += VOX
+
+        # reject blobs that are clearly too short or too big
+        if length < 0.75 * OBJECT_SIZE[1] or length > 1.25 * OBJECT_SIZE[1]:
+            continue
+        if width > 1.25 * OBJECT_SIZE[0]:
+            continue
+        # Give it a score because we don't have the height, so lets put the ones
+        # That have closer values as "preferred" or more likely
+        score = abs(length - OBJECT_SIZE[1]) + abs(width - OBJECT_SIZE[0])
+        candidates.append((score, center_x, center_y))
+
+    candidates.sort()
+    # Return the sorted (but only the center_x and center_y
+    return [(center_x, center_y) for _, center_x, center_y in candidates]
+    
 
 def object_points(pts, guess, radius=0.16):
     """Lidar points near a guessed object position, in the WORLD frame.
@@ -1096,8 +1216,44 @@ def object_points(pts, guess, radius=0.16):
 def inspect_candidate(cx, cy):
     """TODO: decide whether the candidate at (cx, cy) is the pick object (OBJECT_SIZE).
     Return (x, y, yaw, points) if it is, else None."""
-    assert False, 'TODO (PART 4): inspect_candidate is not implemented yet'
+        
+    free = vmap.free()
+    
+    robot_x, robot_y, _ = stretch.pose()
+    
+    spots = []
+    
+    # Check for all the spots we can park aroun the object
+    for parking_spot in np.linspace(0, 2 * np.pi, 16, endpoint=False):
+        x, y = cx + 0.5 * np.cos(parking_spot), cy + 0.5 * np.sin(parking_spot)
+        iy, ix = vmap.cell(x, y)
+        if vmap.inside(iy, ix) and free[iy, ix]:
+            spots.append((np.hypot(x - robot_x, y - robot_y), x, y))
+    spots.sort()
 
+    # Drive to one of the 2 closest spots, facing the candidate
+    arrived = False
+    for _, x, y in spots[:2]:
+        theta = math.atan2(cy - y, cx - x)
+        if go_to(x, y, theta=theta, tol=0.12, attempts=3, time_limit=45):
+            arrived = True
+            break
+    if not arrived:
+        return None
+
+    # Robot is standing still, so take a fresh scan
+    new_pts = fresh_scan()
+    w = object_points(new_pts, (cx, cy))
+    if len(w) < 5: # If there's not enough LiDAR points, then there's obviously not an object there 
+        return None
+
+    pred_x, pred_y, yaw, length, width = rect_fit(w[:, :2])
+    height = w[:, 2].max() #Gives us the max because we need to check the highest it goes to because scan isn't perfect sadly
+
+    if length < OBJECT_SIZE[1]+0.05 and width < OBJECT_SIZE[0] + 0.05 and height < OBJECT_SIZE[2]+0.05:
+        return pred_x, pred_y, yaw, w
+    return None
+        
 
 def detect_object():
     """Find the pick object: inspect your object_candidates() one by one with your
@@ -1110,7 +1266,6 @@ def detect_object():
     for cx, cy in cands:
         found = inspect_candidate(cx, cy)
         if found is not None:
-            log(f'object found at ({found[0]:.3f}, {found[1]:.3f}), yaw {math.degrees(found[2]):.1f} deg')
             return found
     return None
 
