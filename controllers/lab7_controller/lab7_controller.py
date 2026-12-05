@@ -400,7 +400,7 @@ class VoxelMap:
         
         x, y = pts[:, 0], pts[:, 1]
         keep = ((x < SELF_BOX[0]-0.2) | (x > SELF_BOX[1]+0.2) |
-                (y < SELF_BOX[2]-0.2) | (y > SELF_BOX[3]+0.2)) & (np.hypot(x, y) < 3) # Find the points we want to keep based on radius and if it's in ths self box
+                (y < SELF_BOX[2]-0.2) | (y > SELF_BOX[3]+0.2)) & (np.hypot(x, y) < 5) # Find the points we want to keep based on radius and if it's in ths self box
         pts = pts[keep]
         if len(pts) == 0: # If no points are left after filtering, return
             return
@@ -742,7 +742,7 @@ def mark_obstacle(px, py):
 
 FRONT_STOP_GAP = 0.08 #in meters
 PROGRESS_WINDOW = 20 #number of steps or points we can look forward when determining closest pt index to avoid U-turn issues
-LOOKAHEAD_DIST = 0.35 #in meters
+LOOKAHEAD_DIST = 0.2 #in meters
 
 TURN_GAIN = 1
 
@@ -802,6 +802,14 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
         if v > 0.01 and front_gap < FRONT_STOP_GAP:
             stretch.drive(0, 0)
             return 'blocked'
+
+        if abs(bearing) > 0.7:
+            front_gap, rear_gap = gaps_front_rear(*obstacle_points(last_pts))
+
+            if rear_gap < 0.33:
+                stretch.drive(0, 0)
+                return 'blocked'
+
         stretch.drive(v, omega)
             
 
@@ -857,6 +865,13 @@ def rotate_to(theta, tol=0.05, time_limit=12.0, gain=3.0):
 
         w = np.clip(gain * abs(err), OMEGA_MIN, OMEGA_MAX)
         stretch.drive(0, np.sign(err) * w)
+        
+        # Necessary for the far right 
+        # px, py = obstacle_points(last_pts)
+        # near = footprint_dist(px, py) < 0.3
+        # if near.any():
+            # mark_obstacle(px[near], py[near])
+            # back_off()
 
     stretch.drive(0, 0)
     return False
@@ -890,6 +905,14 @@ def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
             if near.any():
                 mark_obstacle(px[near], py[near])
             back_off()
+            
+        else:
+            # Necessary for the far right 
+            px, py = obstacle_points(last_pts)
+            near = footprint_dist(px, py) < 0.3
+            if near.any():
+                mark_obstacle(px[near], py[near])
+                back_off()
             
         #Timeout just needs to retry until its attempts run on
         
