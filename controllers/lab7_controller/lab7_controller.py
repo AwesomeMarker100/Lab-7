@@ -1400,10 +1400,9 @@ def inspect_candidate(cx, cy):
         return None
 
     fx, fy, yaw, length, width = rect_fit(clean[:, :2])
-    if two_views:
-        valid_dims = (0.105 <= length <= 0.19) and (0.035 <= width <= 0.095) and (length / max(width, 1e-3) >= 1.35)
-    else:
-        valid_dims = (0.105 <= length <= 0.19) and (width <= 0.095)
+    # Same size check for one or two views: both views can see mostly the same face, so the
+    # measured width can be small (the box-outline fit below checks the shape)
+    valid_dims = (0.105 <= length <= 0.19) and (width <= 0.095)
     if valid_dims and width < 0.04:
         # Only the flat 14 cm face was seen: the center is half a width behind it (away from the robot)
         nx_v, ny_v = -math.sin(yaw), math.cos(yaw)
