@@ -1266,8 +1266,9 @@ def _pick_vantage(cx, cy, prefer_angle=None, r_min=0.55, r_max=1.05):
             continue
         yy, xx, wx, wy, dists = yy[in_ring], xx[in_ring], wx[in_ring], wy[in_ring], dists[in_ring]
 
-        # planner.dist counts cell costs (1 per free cell): * VOX makes it ~meters like the other terms
-        scores = VOX * planner.dist[yy, xx] + 2.5 * np.abs(dists - 0.75)
+        # planner.dist (cell costs) dominates on purpose: the closest reachable cell is the most
+        # reliable to drive to (the 45 deg mask above makes the second view really a different side)
+        scores = planner.dist[yy, xx] + 2.5 * np.abs(dists - 0.75)
         scores += np.where(planner.clear[yy, xx] >= R_SWING, 0.0, 4.0)   # room to turn there
         if prefer_angle is not None:
             ang = np.arctan2(wy - cy, wx - cx)
@@ -1305,6 +1306,39 @@ def _collect_object_scans(guess, n_scans=3, radius=0.17):
             if len(op) > 0:
                 chunks.append(op)
     return np.vstack(chunks) if chunks else np.empty((0, 3))
+
+
+def _fit_box(pts, guess):
+    """Fit the known box outline (OBJECT_SIZE footprint) to 2-D lidar points (N x 2).
+
+    The lidar only sees one or two faces, and a minimum-area rectangle around such a partial
+    L-shape can have the right size but the wrong angle. Here we search yaw (3 deg, then 0.5 deg)
+    and center (1 cm, then 2.5 mm) for the 6 x 14 cm rectangle whose outline the points lie on.
+    Returns (cx, cy, yaw of the long axis in [0, pi), mean outline distance [m])."""
+    P = np.asarray(pts, float)[:, :2]
+    hl, hw = OBJECT_SIZE[1] / 2, OBJECT_SIZE[0] / 2
+
+    def cost(cx, cy, th):
+        c, s = np.cos(th), np.sin(th)
+        dx, dy = P[:, 0][:, None] - cx[None], P[:, 1][:, None] - cy[None]
+        a = np.abs(dx * c + dy * s) - hl                 # along the long axis
+        b = np.abs(-dx * s + dy * c) - hw                # across
+        d = np.hypot(np.maximum(a, 0), np.maximum(b, 0)) + np.minimum(np.maximum(a, b), 0)
+        return np.minimum(np.abs(d), 0.02).mean(axis=0)  # robust: one stray point costs at most 2 cm
+
+    best = None
+    for step_c, span_c in ((0.01, 0.08), (0.0025, 0.012)):
+        cs = np.arange(-span_c, span_c + 1e-9, step_c)
+        if best is None:
+            gx, gy, gt = np.meshgrid(guess[0] + cs, guess[1] + cs, np.radians(np.arange(0, 180, 3)), indexing='ij')
+        else:
+            gx, gy, gt = np.meshgrid(best[0] + cs, best[1] + cs, best[2] + np.radians(np.arange(-3, 3.01, 0.5)),
+                                     indexing='ij')
+        gx, gy, gt = gx.ravel(), gy.ravel(), gt.ravel()
+        cst = np.concatenate([cost(gx[i:i + 4000], gy[i:i + 4000], gt[i:i + 4000]) for i in range(0, len(gx), 4000)])
+        k = int(np.argmin(cst))
+        best = (float(gx[k]), float(gy[k]), float(gt[k]) % math.pi, float(cst[k]))
+    return best
 
 
 def inspect_candidate(cx, cy):
@@ -1381,6 +1415,13 @@ def inspect_candidate(cx, cy):
     if not valid_dims:
         log(f'inspect ({cx:.2f}, {cy:.2f}): rejected by dims L={length:.3f} W={width:.3f} H={z_top:.3f}')
         return None
+    if two_views:
+        # The rectangle confirmed the size; the box-outline fit gives a much better yaw and center
+        bfx, bfy, byaw, bcost = _fit_box(clean[:, :2], (fx, fy))
+        if bcost < 0.01:
+            log(f'inspect: box fit yaw {math.degrees(byaw):.1f} deg (rect {math.degrees(yaw):.1f}), '
+                f'outline error {bcost * 1000:.1f} mm')
+            fx, fy, yaw = bfx, bfy, byaw
 
     log(f'inspect ({cx:.2f}, {cy:.2f}): MATCH L={length:.3f} W={width:.3f} H={z_top:.3f} '
         f'yaw={math.degrees(yaw):.1f} deg (views={2 if two_views else 1})')
@@ -1394,7 +1435,7 @@ def detect_object():
 
     Returns (x, y, yaw, points) of the first candidate that is the object, or None."""
     cands = object_candidates()
-    if vmap.top() is not None:
+    if vmap.top() is not None:  
         cands = cands[:8]                # with heights the box is among the first few
     for cx, cy in cands:
         found = inspect_candidate(cx, cy)
