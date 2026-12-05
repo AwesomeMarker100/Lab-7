@@ -1140,7 +1140,7 @@ def rect_fit(pts):
     # Also find the center point
     _, final_orientation, along_min, along_max, opp_min, opp_max = min # Don't need area, but we do need the maxes
     co, si = np.cos(final_orientation), np.sin(final_orientation)
-    along_center, opp_center = (along_min + along_min) / 2, (opp_min + opp_max) / 2
+    along_center, opp_center = (along_min + along_max) / 2, (opp_min + opp_max) / 2
     center_x = along_center * co - opp_center * si
     center_y = along_center * si + opp_center * co
 
@@ -1164,7 +1164,7 @@ def object_candidates():
     
     area_cells = (OBJECT_SIZE[0] * OBJECT_SIZE[1]) / VOX**2 # Total number of cells for the area
     min_cells = 2 # Least amount of cells is 2 b/c of 0.14 at 45 degrees is 0.1 (so it barely fits)
-    max_cells = int(1.25 * area_cells) # Max is at most double, but shouldn't ever happen
+    max_cells = int(2 * area_cells) # Max is at most double, but shouldn't ever happen
 
     occ = vmap.occupied()
     labels, num_objects = ndimage.label(occ, structure=np.ones((3, 3)))
@@ -1173,7 +1173,7 @@ def object_candidates():
     candidates = []
     
     # Go through all the objects
-    for obj in range(num_objects):
+    for obj in range(1, num_objects + 1):
     
         rows, cols = np.where(labels == obj)
         # If not in the range, we don't want it
@@ -1186,9 +1186,9 @@ def object_candidates():
         width += VOX
 
         # reject blobs that are clearly too short or too big
-        if length < 0.75 * OBJECT_SIZE[1] or length > 1.25 * OBJECT_SIZE[1]:
+        if length < 0.5 * OBJECT_SIZE[1] or length > 1.5 * OBJECT_SIZE[1]:
             continue
-        if width > 1.25 * OBJECT_SIZE[0]:
+        if width > 1.5 * OBJECT_SIZE[0]:
             continue
         # Give it a score because we don't have the height, so lets put the ones
         # That have closer values as "preferred" or more likely
@@ -1230,12 +1230,13 @@ def inspect_candidate(cx, cy):
         if vmap.inside(iy, ix) and free[iy, ix]:
             spots.append((np.hypot(x - robot_x, y - robot_y), x, y))
     spots.sort()
-
+    
     # Drive to one of the 2 closest spots, facing the candidate
     arrived = False
     for _, x, y in spots[:2]:
         theta = math.atan2(cy - y, cx - x)
-        if go_to(x, y, theta=theta, tol=0.12, attempts=3, time_limit=45):
+        ok = go_to(x, y, theta=theta, tol=0.12, attempts=3, time_limit=45)
+        if ok:
             arrived = True
             break
     if not arrived:
@@ -1244,12 +1245,13 @@ def inspect_candidate(cx, cy):
     # Robot is standing still, so take a fresh scan
     new_pts = fresh_scan()
     w = object_points(new_pts, (cx, cy))
+    print(f"[inspect] scan pts={len(new_pts)}, pts near candidate={len(w)}")
     if len(w) < 5: # If there's not enough LiDAR points, then there's obviously not an object there 
         return None
 
     pred_x, pred_y, yaw, length, width = rect_fit(w[:, :2])
     height = w[:, 2].max() #Gives us the max because we need to check the highest it goes to because scan isn't perfect sadly
-
+    
     if length < OBJECT_SIZE[1]+0.05 and width < OBJECT_SIZE[0] + 0.05 and height < OBJECT_SIZE[2]+0.05:
         return pred_x, pred_y, yaw, w
     return None
@@ -1261,7 +1263,8 @@ def detect_object():
 
     Returns (x, y, yaw, points) of the first candidate that is the object, or None."""
     cands = object_candidates()
-    if vmap.top() is not None:
+    top = vmap.top()
+    if top is not None:
         cands = cands[:8]                # with heights the box is among the first few
     for cx, cy in cands:
         found = inspect_candidate(cx, cy)
