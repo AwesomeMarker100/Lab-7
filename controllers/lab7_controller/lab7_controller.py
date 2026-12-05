@@ -80,6 +80,8 @@ V_MAX = 0.26                   # [m/s] top driving speed
 LIFT_TRAVEL = 0.22             # lift height while driving (gripper stowed, see stow())
 WRIST_STOW = math.pi - 0.3     # wrist yaw that tucks the gripper above the base
 # Add your own parameters (thresholds, gains, speeds, ...) here.
+MAP_NEAR_IGNORE = 0.45         # [m] obstacle hits closer than this to the robot are not mapped.
+                               #if we don't use this then the robot boxes (rings) itself into a prison for which it cannot escape sadly 
 
 viz = dict(path=None, targets=None, obj=None, phase='starting', last=-1.0)
 
@@ -398,11 +400,12 @@ class VoxelMap:
         lidarPtsWorld = to_world(pts, pose3d) # Get the pts in the world
         self_x, self_y = pose3d[0][0], pose3d[0][1] # Get the x y points of the robot position
 
-        bx, by = pts[:, 0], pts[:, 1]        # base frame: for the robot's own body box
-        wz = lidarPtsWorld[:, 2]              # world height above the floor (includes roll/pitch)
+        bx, by = pts[:, 0], pts[:, 1]        # base frame: for the robot's own body box (only care about x, y)
+        wz = lidarPtsWorld[:, 2]              # world height above the floor (includes roll/pitch), originally used bz but not te4chnically accurate since it will pitch/roll up 
 
         in_self_mask =(bx > SELF_BOX[0]) & (bx < SELF_BOX[1]) & (by > SELF_BOX[2]) & (by < SELF_BOX[3])
-        is_obstacle_mask = ~in_self_mask & (wz >= FLOOR_Z) & (wz <= ROBOT_HEIGHT)
+        near_robot_mask = np.hypot(bx, by) < MAP_NEAR_IGNORE   # too close to trust as a map obstacle
+        is_obstacle_mask = ~in_self_mask & ~near_robot_mask & (wz >= FLOOR_Z) & (wz <= ROBOT_HEIGHT)
         is_floor_mask = ~in_self_mask & (wz < FLOOR_Z)
 
         world_x, world_y = lidarPtsWorld[:, 0], lidarPtsWorld[:, 1]
@@ -451,11 +454,16 @@ class VoxelMap:
     OCCUPIED_HIT_THRESHOLD = 3
     FREE_COUNT_THRESHOLD = OCCUPIED_HIT_THRESHOLD
 
+    # a cell's hits must also be at least this fraction of the times rays passed through it as free:
+    # mitigates a few hits turning into an obstacle if it was marked free a million times at a later point
+    #it's basically an extra "evidence" metric that adds some leniency
+    OCCUPIED_FREE_RATIO = 0.005
+
     def occupied(self):
         """TODO: 2-D obstacle map (ny x nx, bool) from self.col_hits. Like the Lab 5 threshold:
         a few stray hits must not become obstacles."""
 
-        return self.col_hits >= self.OCCUPIED_HIT_THRESHOLD
+        return (self.col_hits >= self.OCCUPIED_HIT_THRESHOLD) & (self.col_hits >= self.OCCUPIED_FREE_RATIO * self.free_count)
 
 
     def top(self):
@@ -549,6 +557,12 @@ class Planner:
 
     CARDINAL_NEIGHBORS = [(-1, 0), (1, 0), (0, -1), (0, 1)]
     DIAGONAL_NEIGHBORS = [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+    ESCAPE_ZONE_RADIUS = 8 #free cells within this many cells of start can be gone through without being passable which is good for "tight" spots, measured in CELLS
+
+    ESCAPE_ZONE_COST = 100
+
+    TIGHT_ZONE_COST = 100   # extra cost of "tight" cells: free, at least R_TIGHT but less than r_lethal from obstacles
+                            # (lets paths squeeze through narrow doorways, only when there is no roomier way)
 
     def from_robot(self, x, y):
         """Shortest paths from the robot at world (x, y) to every cell (Dijkstra or A*).
@@ -567,6 +581,22 @@ class Planner:
 
         start_row, start_col = self.m.cell(x, y)
 
+        in_escape_zone = np.zeros(shape=(self.ny, self.nx), dtype=bool)
+
+        escape_row_start, escape_row_end = max(0, start_row  - self.ESCAPE_ZONE_RADIUS), start_row + self.ESCAPE_ZONE_RADIUS + 1
+        
+        escape_col_start, escape_col_end = max(0, start_col - self.ESCAPE_ZONE_RADIUS), start_col + self.ESCAPE_ZONE_RADIUS + 1
+
+        in_escape_zone[escape_row_start:escape_row_end, escape_col_start:escape_col_end] = self.free[escape_row_start:escape_row_end, escape_col_start:escape_col_end]
+        cost_copy[in_escape_zone & ~self.passable] += self.ESCAPE_ZONE_COST
+
+        # tight tier: free cells with at least R_TIGHT clearance that are not passable (e.g. narrow doorways)
+        in_tight_zone = self.free & (self.clear >= R_TIGHT) & ~self.passable & ~in_escape_zone
+        cost_copy[in_tight_zone] += self.TIGHT_ZONE_COST
+
+        walkable = self.passable | in_escape_zone | in_tight_zone
+
+
         #if start cost is inf, then every path will be inf and robot won't go anywhere
         if cost_copy[start_row, start_col] == np.inf:
             cost_copy[start_row, start_col] = 1
@@ -574,7 +604,7 @@ class Planner:
 
         for curr_y in range(self.ny):
             for curr_x in range(self.nx):
-                if (curr_y, curr_x) != (start_row, start_col) and  not self.passable[curr_y, curr_x]:
+                if (curr_y, curr_x) != (start_row, start_col) and not walkable[curr_y, curr_x]:
                     continue #If not able to reach it, it's going to be 0 in the 2D graph
 
                 node_num = curr_y * self.nx + curr_x
@@ -582,7 +612,7 @@ class Planner:
                 for neigh_x_add, neigh_y_add in self.CARDINAL_NEIGHBORS:
                     act_x, act_y = curr_x + neigh_x_add, curr_y + neigh_y_add
 
-                    if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: 
+                    if not self.m.inside(act_y, act_x) or not walkable[act_y, act_x]: 
                         continue
 
                     neighbor_node_num = act_y * self.nx + act_x
@@ -596,7 +626,7 @@ class Planner:
                 for neigh_x_add, neigh_y_add in self.DIAGONAL_NEIGHBORS:
                     act_x, act_y = curr_x + neigh_x_add, curr_y + neigh_y_add
 
-                    if not self.m.inside(act_y, act_x) or not self.passable[act_y, act_x]: 
+                    if not self.m.inside(act_y, act_x) or not walkable[act_y, act_x]: 
                         continue
                     neighbor_node_num = act_y * self.nx + act_x
 
